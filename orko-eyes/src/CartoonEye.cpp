@@ -104,30 +104,38 @@ void CartoonEye::draw(lgfx::LovyanGFX& dst) {
   const int cy = (int)_cy;
   const int eyeR = (int)_eyeR;
 
-  dst.fillCircle(cx, cy, eyeR + 10, _lid);
-  dst.fillCircle(cx, cy, eyeR + 2, _sclera);
-
-  const int irisR = (int)(eyeR * 0.52f);
+  // Yellow iris stays centered; long axis follows the screen's wider side.
+  // Base size was 0.8 * eyeR; +50% in both axes → 1.2 * eyeR.
+  const int irisLong = (int)(eyeR * 1.2f);
+  const float aspect = (_w >= _h) ? ((float)_h / (float)_w) : ((float)_w / (float)_h);
+  const int irisShort = (int)(irisLong * aspect);
+  const int irisRx = (_w >= _h) ? irisLong : irisShort;
+  const int irisRy = (_w >= _h) ? irisShort : irisLong;
+  const int innerR = (int)(irisLong * 0.31f);  // half of previous 0.62
   const int pupilR = (int)(eyeR * 0.22f);
-  const int irisX = cx + (int)(_lookX * eyeR * 0.55f);
-  const int irisY = cy + (int)(_lookY * eyeR * 0.55f);
 
-  dst.fillCircle(irisX, irisY, irisR, _irisOuter);
-  dst.fillCircle(irisX, irisY, (int)(irisR * 0.62f), _irisInner);
+  // Yellow fixed at center; pupil/inner gray look around within the ellipse.
+  const int pupilX = cx + (int)(_lookX * irisRx * 0.55f);
+  const int pupilY = cy + (int)(_lookY * irisRy * 0.55f);
+
+  dst.fillEllipse(cx, cy, irisRx, irisRy, _irisOuter);
 
   for (int a = 0; a < 360; a += 18) {
     float rad = a * (float)M_PI / 180.0f;
-    int x1 = irisX + (int)(cosf(rad) * irisR * 0.25f);
-    int y1 = irisY + (int)(sinf(rad) * irisR * 0.25f);
-    int x2 = irisX + (int)(cosf(rad) * irisR * 0.95f);
-    int y2 = irisY + (int)(sinf(rad) * irisR * 0.95f);
+    const float c = cosf(rad);
+    const float s = sinf(rad);
+    int x1 = cx + (int)(c * irisRx * 0.25f);
+    int y1 = cy + (int)(s * irisRy * 0.25f);
+    int x2 = cx + (int)(c * irisRx * 0.95f);
+    int y2 = cy + (int)(s * irisRy * 0.95f);
     dst.drawLine(x1, y1, x2, y2, _irisOuter);
   }
 
-  dst.fillCircle(irisX, irisY, pupilR, _pupil);
+  dst.fillCircle(pupilX, pupilY, innerR, _irisInner);
+  dst.fillCircle(pupilX, pupilY, pupilR, _pupil);
 
-  const int hx = irisX - pupilR / 2 - 4;
-  const int hy = irisY - pupilR / 2 - 6;
+  const int hx = pupilX - pupilR / 2 - 4;
+  const int hy = pupilY - pupilR / 2 - 6;
   const int hiBig = pupilR / 3 > 3 ? pupilR / 3 : 3;
   const int hiSmall = pupilR / 5 > 2 ? pupilR / 5 : 2;
   dst.fillCircle(hx, hy, hiBig, _highlight);
@@ -144,16 +152,13 @@ void CartoonEye::draw(lgfx::LovyanGFX& dst) {
     if (_blink < 0.95f) {
       int slit = (int)((1.0f - _blink) * eyeR * 1.6f);
       if (slit < 2) slit = 2;
-      dst.fillRoundRect(cx - eyeR - 2, cy - slit / 2, eyeR * 2 + 4, slit, slit / 2, _sclera);
+      dst.fillRoundRect(cx - eyeR - 2, cy - slit / 2, eyeR * 2 + 4, slit, slit / 2, _bg);
       dst.setClipRect(cx - eyeR, cy - slit / 2, eyeR * 2, slit);
-      dst.fillCircle(irisX, irisY, irisR, _irisOuter);
-      dst.fillCircle(irisX, irisY, (int)(irisR * 0.62f), _irisInner);
-      dst.fillCircle(irisX, irisY, pupilR, _pupil);
+      dst.fillEllipse(cx, cy, irisRx, irisRy, _irisOuter);
+      dst.fillCircle(pupilX, pupilY, innerR, _irisInner);
+      dst.fillCircle(pupilX, pupilY, pupilR, _pupil);
       dst.fillCircle(hx, hy, hiBig, _highlight);
       dst.clearClipRect();
     }
   }
-
-  dst.drawCircle(cx, cy, eyeR + 1, _lid);
-  dst.drawCircle(cx, cy, eyeR + 2, _bg);
 }

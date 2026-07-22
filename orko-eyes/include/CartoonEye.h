@@ -2,7 +2,7 @@
 
 #include <LovyanGFX.hpp>
 #include <stdint.h>
-
+#include "BoardConfig.h"
 // Procedural cartoon eye rendered into a sprite / canvas.
 class CartoonEye {
  public:
@@ -45,12 +45,12 @@ class CartoonEye {
   uint32_t _nextBlinkMs = 0;
   bool _blinking = false;
 
-  // Palette — warm amber iris on near-black surround
-  uint16_t _bg       = 0x1082;  // deep charcoal
-  uint16_t _sclera   = 0xEF5D;  // off-white
-  uint16_t _irisOuter = 0xC340; // amber
-  uint16_t _irisInner = 0xFE60; // bright gold
-  uint16_t _pupil    = 0x0000;
-  uint16_t _lid      = 0x2945;  // dark lid
-  uint16_t _highlight = 0xFFFF;
+  // Logical palette — panelColor() compensates for IPS RGB565 inversion on this display.
+  uint16_t _bg        = panelColor(0x0000);  // black
+  uint16_t _sclera    = panelColor(0x0000);  // black eye base
+  uint16_t _irisOuter = panelColor(0xFDE0);  // yellow (high R, mid-high G, no blue)
+  uint16_t _irisInner = panelColor(0x4208);  // dark gray
+  uint16_t _pupil     = panelColor(0x0000);  // black
+  uint16_t _lid       = panelColor(0x0000);  // black
+  uint16_t _highlight = panelColor(0xFFDE);  // warm catchlight on pupil
 };

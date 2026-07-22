@@ -19,3 +19,12 @@ static constexpr int PIN_TOUCH_INT = 17;
 static constexpr int PIN_TOUCH_RST = 18;
 
 static constexpr int PIN_RGB_LED = 42;
+
+// ILI9341 IPS on ES3C28P inverts RGB565 channels; pre-invert logical colors before draw.
+static constexpr uint16_t invert565(uint16_t c) {
+  return ((31 - (c >> 11)) << 11) | ((63 - ((c >> 5) & 0x3F)) << 5) | (31 - (c & 0x1F));
+}
+
+static constexpr uint16_t panelColor(uint16_t logical565) {
+  return invert565(logical565);
+}

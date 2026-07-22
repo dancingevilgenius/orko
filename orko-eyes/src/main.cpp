@@ -15,7 +15,7 @@ void setup() {
   display.init();
   display.setRotation(0);  // portrait; USB toward bottom on ES3C28P
   display.setBrightness(200);
-  display.fillScreen(TFT_BLACK);
+  display.fillScreen(panelColor(TFT_BLACK));
 
   canvas.setColorDepth(16);
   useCanvas = canvas.createSprite(LCD_WIDTH, LCD_HEIGHT);
