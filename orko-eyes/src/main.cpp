@@ -2,11 +2,26 @@
 #include "OrkoDisplay.h"
 #include "CartoonEye.h"
 #include "BoardConfig.h"
+#include "EyeSync.h"
+
+#if ORKO_ENABLE_EXTERNAL_INPUT
+#include "input/InputRouter.h"
+#include "input/BleHidGamepadSource.h"
+#include "input/QwiicJoystickSource.h"
+#endif
 
 OrkoDisplay display;
 lgfx::LGFX_Sprite canvas(&display);
 CartoonEye eye;
+EyeSync eyeSync;
 bool useCanvas = false;
+
+#if ORKO_ENABLE_EXTERNAL_INPUT
+InputRouter inputs;
+BleHidGamepadSource blePad;
+QwiicJoystickSource qwiicStick;
+bool prevBlinkPressed = false;
+#endif
 
 void setup() {
   Serial.begin(115200);
@@ -25,16 +40,46 @@ void setup() {
 
   randomSeed(esp_random());
   eye.begin(LCD_WIDTH, LCD_HEIGHT);
+  eyeSync.begin();
 
-  Serial.println("orko-eyes ready");
+#if ORKO_ENABLE_EXTERNAL_INPUT
+  // Controllers only when explicitly enabled (see platformio.ini).
+  inputs.add(&blePad);
+  inputs.add(&qwiicStick);
+  inputs.begin();
+  Serial.println("orko-eyes ready (external input ON)");
+#else
+  Serial.println("orko-eyes ready (external input OFF)");
+#endif
 }
 
 void loop() {
   const uint32_t now = millis();
 
-  int16_t tx = 0, ty = 0;
-  eye.lookAt((float)tx, (float)ty, display.getTouch(&tx, &ty));
+  if (!eye.remoteControl()) {
+#if ORKO_ENABLE_EXTERNAL_INPUT
+    inputs.update();
+    const InputState in = inputs.read();
+    if (in.present && in.active) {
+      const float screenX = (LCD_WIDTH * 0.5f) + in.lookX * (LCD_WIDTH * 0.42f);
+      const float screenY = (LCD_HEIGHT * 0.5f) + in.lookY * (LCD_HEIGHT * 0.42f);
+      eye.lookAt(screenX, screenY, true);
+      if (in.blinkPressed && !prevBlinkPressed) {
+        eye.triggerBlink();
+      }
+    } else {
+      int16_t tx = 0, ty = 0;
+      eye.lookAt((float)tx, (float)ty, display.getTouch(&tx, &ty));
+    }
+    prevBlinkPressed = in.blinkPressed;
+#else
+    int16_t tx = 0, ty = 0;
+    eye.lookAt((float)tx, (float)ty, display.getTouch(&tx, &ty));
+#endif
+  }
+
   eye.update(now);
+  eyeSync.update(eye);
 
   if (useCanvas) {
     eye.draw(canvas);

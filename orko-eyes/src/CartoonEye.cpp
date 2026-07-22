@@ -47,6 +47,8 @@ void CartoonEye::pickNextBlink(uint32_t nowMs) {
 }
 
 void CartoonEye::lookAt(float x, float y, bool active) {
+  if (_remoteControl) return;
+
   _touchSteer = active;
   if (!active) return;
 
@@ -61,7 +63,27 @@ void CartoonEye::lookAt(float x, float y, bool active) {
   _touchLookY = ny * 0.42f;
 }
 
+void CartoonEye::applyRemote(float lookX, float lookY, float blink) {
+  _lookX = lookX;
+  _lookY = lookY;
+  if (blink < 0.0f) blink = 0.0f;
+  if (blink > 1.0f) blink = 1.0f;
+  _blink = blink;
+  _blinking = blink > 0.01f;
+}
+
+void CartoonEye::triggerBlink() {
+  if (_remoteControl || _blinking) return;
+  _blinking = true;
+  _blinkStartMs = millis();
+  _blinkDurationMs = 140 + random(80);
+}
+
 void CartoonEye::update(uint32_t nowMs) {
+  if (_remoteControl) {
+    return;
+  }
+
   if (_touchSteer) {
     _lookX += (_touchLookX - _lookX) * 0.22f;
     _lookY += (_touchLookY - _lookY) * 0.22f;

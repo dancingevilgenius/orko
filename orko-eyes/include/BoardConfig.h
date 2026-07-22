@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdint.h>
+
 // Hosyond / LCDWiki ES3C28P (ESP32-S3 2.8" IPS capacitive)
 
 static constexpr int LCD_WIDTH  = 240;
@@ -17,6 +19,10 @@ static constexpr int PIN_TOUCH_SDA = 16;
 static constexpr int PIN_TOUCH_SCL = 15;
 static constexpr int PIN_TOUCH_INT = 17;
 static constexpr int PIN_TOUCH_RST = 18;
+
+// Shared I2C bus (touch + Qwiic accessories)
+static constexpr int PIN_I2C_SDA = PIN_TOUCH_SDA;
+static constexpr int PIN_I2C_SCL = PIN_TOUCH_SCL;
 
 static constexpr int PIN_RGB_LED = 42;
 

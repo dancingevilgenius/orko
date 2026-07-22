@@ -3,6 +3,7 @@
 #include <LovyanGFX.hpp>
 #include <stdint.h>
 #include "BoardConfig.h"
+
 // Procedural cartoon eye rendered into a sprite / canvas.
 class CartoonEye {
  public:
@@ -12,6 +13,18 @@ class CartoonEye {
 
   // Optional: steer gaze toward a screen point (e.g. touch). Pass false to resume idle.
   void lookAt(float x, float y, bool active);
+
+  // When true, update() does not advance local idle animation; use applyRemote().
+  void setRemoteControl(bool on) { _remoteControl = on; }
+  bool remoteControl() const { return _remoteControl; }
+  void applyRemote(float lookX, float lookY, float blink);
+
+  // Start a blink on the next update (e.g. controller face button / stick click).
+  void triggerBlink();
+
+  float lookX() const { return _lookX; }
+  float lookY() const { return _lookY; }
+  float blink() const { return _blink; }
 
  private:
   void pickNextLook(uint32_t nowMs);
@@ -44,6 +57,8 @@ class CartoonEye {
   uint32_t _blinkDurationMs = 160;
   uint32_t _nextBlinkMs = 0;
   bool _blinking = false;
+
+  bool _remoteControl = false;
 
   // Logical palette — panelColor() compensates for IPS RGB565 inversion on this display.
   uint16_t _bg        = panelColor(0x0000);  // black
