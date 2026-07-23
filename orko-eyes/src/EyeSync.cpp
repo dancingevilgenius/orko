@@ -15,8 +15,10 @@ static NimBLEUUID SERVICE_UUID("7f2a0001-8c4e-4f1b-9a6d-12ab34cd5601");
 static NimBLEUUID GAZE_UUID("7f2a0002-8c4e-4f1b-9a6d-12ab34cd5601");
 
 static constexpr size_t kGazeBytes = 6;
-static constexpr uint32_t kPublishIntervalMs = 33;   // ~30 Hz
-static constexpr uint32_t kScanRestartMs = 3000;
+static constexpr uint32_t kPublishIntervalMs = 33;    // ~30 Hz
+static constexpr uint32_t kStatusLogMs = 5000;
+static constexpr uint32_t kScanBurstMs = 2500;         // scan for peer
+static constexpr uint32_t kAdvertiseOnlyMs = 1500;     // let ads be heard
 
 static NimBLEServer* gServer = nullptr;
 static NimBLECharacteristic* gGazeChar = nullptr;
@@ -28,6 +30,8 @@ static volatile bool gPeerConnected = false;
 static volatile bool gHaveIncoming = false;
 static uint8_t gIncoming[kGazeBytes] = {};
 static bool gConnecting = false;
+static bool gScanBurstActive = false;
+static uint32_t gPhaseStartMs = 0;
 
 static void packGaze(uint8_t* out, float lookX, float lookY, float blink) {
   auto q15 = [](float v) -> int16_t {
@@ -62,10 +66,19 @@ static int cmpMac(const uint8_t* a, const uint8_t* b) {
   return 0;
 }
 
+static bool looksLikePeer(NimBLEAdvertisedDevice* device) {
+  if (!device) return false;
+  if (device->isAdvertisingService(SERVICE_UUID)) return true;
+  if (device->haveServiceUUID() && device->getServiceUUID().equals(SERVICE_UUID)) return true;
+  // 128-bit UUID often lands in scan response; name is a reliable fallback.
+  if (device->haveName() && device->getName() == "OrkoEye") return true;
+  return false;
+}
+
 class ServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer* /*server*/) override {
     gPeerConnected = true;
-    Serial.println("EyeSync: peer connected (peripheral)");
+    Serial.println("EyeSync: peer connected (we are LEADER / peripheral)");
   }
 
   void onDisconnect(NimBLEServer* /*server*/) override {
@@ -80,7 +93,7 @@ class ClientCallbacks : public NimBLEClientCallbacks {
   void onConnect(NimBLEClient* /*client*/) override {
     gPeerConnected = true;
     gConnecting = false;
-    Serial.println("EyeSync: connected to peer (central/follower)");
+    Serial.println("EyeSync: connected to peer (we are FOLLOWER / central)");
   }
 
   void onDisconnect(NimBLEClient* /*client*/) override {
@@ -88,7 +101,7 @@ class ClientCallbacks : public NimBLEClientCallbacks {
     gRemoteGaze = nullptr;
     gHaveIncoming = false;
     gConnecting = false;
-    Serial.println("EyeSync: disconnected from peer (central)");
+    Serial.println("EyeSync: disconnected from peer (central) — will rescan");
   }
 };
 
@@ -110,11 +123,19 @@ static void notifyCb(NimBLERemoteCharacteristic* /*chr*/, uint8_t* data, size_t 
   }
 }
 
+static void ensureAdvertising() {
+  NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+  if (!adv->isAdvertising()) {
+    NimBLEDevice::startAdvertising();
+  }
+}
+
 static bool connectAsFollower(NimBLEAdvertisedDevice* advertisedDevice) {
   if (gConnecting || (gClient && gClient->isConnected())) return false;
   gConnecting = true;
 
   NimBLEDevice::getScan()->stop();
+  gScanBurstActive = false;
 
   if (!gClient) {
     gClient = NimBLEDevice::createClient();
@@ -124,57 +145,75 @@ static bool connectAsFollower(NimBLEAdvertisedDevice* advertisedDevice) {
   Serial.printf("EyeSync: connecting to leader %s\n",
                 advertisedDevice->getAddress().toString().c_str());
 
-  if (!gClient->connect(advertisedDevice)) {
-    Serial.println("EyeSync: connect failed");
+  // Copy address before connect; advertisedDevice may be invalidated after stop.
+  NimBLEAddress addr = advertisedDevice->getAddress();
+
+  if (!gClient->connect(addr, true)) {
+    Serial.println("EyeSync: connect failed — will retry");
     gConnecting = false;
+    ensureAdvertising();
     return false;
   }
 
   NimBLERemoteService* svc = gClient->getService(SERVICE_UUID);
   if (!svc) {
-    Serial.println("EyeSync: service missing");
+    Serial.println("EyeSync: service missing on peer");
     gClient->disconnect();
     gConnecting = false;
+    ensureAdvertising();
     return false;
   }
 
   gRemoteGaze = svc->getCharacteristic(GAZE_UUID);
   if (!gRemoteGaze) {
-    Serial.println("EyeSync: gaze char missing");
+    Serial.println("EyeSync: gaze characteristic missing");
     gClient->disconnect();
     gConnecting = false;
+    ensureAdvertising();
     return false;
   }
 
   if (gRemoteGaze->canNotify()) {
     if (!gRemoteGaze->subscribe(true, notifyCb)) {
       Serial.println("EyeSync: notify subscribe failed");
+    } else {
+      Serial.println("EyeSync: subscribed to gaze notifications");
     }
+  } else {
+    Serial.println("EyeSync: peer gaze char cannot notify");
   }
 
+  gConnecting = false;
   return true;
 }
 
 class ScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
   void onResult(NimBLEAdvertisedDevice* advertisedDevice) override {
 #if ORKO_ENABLE_EXTERNAL_INPUT
-    // Only claim HID pads when external input is compiled in and begun.
     if (BleHidGamepadSource::instance() &&
         BleHidGamepadSource::instance()->onAdvertisedDevice(advertisedDevice)) {
       return;
     }
 #endif
 
-    if (!advertisedDevice->isAdvertisingService(SERVICE_UUID)) return;
+    if (!looksLikePeer(advertisedDevice)) return;
     if (gConnecting || (gClient && gClient->isConnected())) return;
 
     const uint8_t* peer = advertisedDevice->getAddress().getNative();
     // Higher MAC connects to lower MAC (lower MAC stays leader/peripheral).
-    if (cmpMac(gLocalMac, peer) <= 0) return;
+    if (cmpMac(gLocalMac, peer) <= 0) {
+      // We are lower-or-equal MAC: stay peripheral; peer should connect to us.
+      return;
+    }
 
+    Serial.printf("EyeSync: saw peer %s (name='%s') — we are follower\n",
+                  advertisedDevice->getAddress().toString().c_str(),
+                  advertisedDevice->haveName() ? advertisedDevice->getName().c_str() : "");
     connectAsFollower(advertisedDevice);
   }
 };
+
+static ScanCallbacks gScanCallbacks;
 
 }  // namespace
 
@@ -184,9 +223,8 @@ int EyeSync::compareMac(const uint8_t* a, const uint8_t* b) {
 
 void EyeSync::begin() {
   NimBLEDevice::init("OrkoEye");
-  NimBLEDevice::setPower(ESP_PWR_LVL_P6);
+  NimBLEDevice::setPower(ESP_PWR_LVL_P9);
 #if ORKO_ENABLE_EXTERNAL_INPUT
-  // Bonding helps many BLE HID pads; skip when input is disabled.
   NimBLEDevice::setSecurityAuth(true, true, true);
 #endif
 
@@ -194,6 +232,7 @@ void EyeSync::begin() {
   memcpy(_localMac, local.getNative(), 6);
   memcpy(gLocalMac, _localMac, 6);
   Serial.printf("EyeSync: local MAC %s\n", local.toString().c_str());
+  Serial.println("EyeSync: no manual pairing — keep both boards powered nearby");
 
   gServer = NimBLEDevice::createServer();
   gServer->setCallbacks(new ServerCallbacks());
@@ -208,15 +247,18 @@ void EyeSync::begin() {
   service->start();
 
   startAdvertising();
-  startScan();
+  // Start in advertise-only phase so peers can discover us before we scan.
+  gScanBurstActive = false;
+  gPhaseStartMs = millis();
   _started = true;
   _isLeader = true;
-  Serial.println("EyeSync: advertising + scanning for peer");
+  Serial.println("EyeSync: advertising as OrkoEye; will scan in bursts for peer");
 }
 
 void EyeSync::startAdvertising() {
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
   adv->addServiceUUID(SERVICE_UUID);
+  adv->setName("OrkoEye");
   adv->setScanResponse(true);
   adv->setMinPreferred(0x06);
   adv->setMaxPreferred(0x12);
@@ -225,12 +267,16 @@ void EyeSync::startAdvertising() {
 
 void EyeSync::startScan() {
   NimBLEScan* scan = NimBLEDevice::getScan();
-  scan->setAdvertisedDeviceCallbacks(new ScanCallbacks(), false);
-  scan->setInterval(100);
-  scan->setWindow(80);
+  scan->setAdvertisedDeviceCallbacks(&gScanCallbacks, false);
+  // Low duty cycle so advertising still gets airtime while scanning.
+  scan->setInterval(320);  // units of 0.625ms ≈ 200ms
+  scan->setWindow(48);     // ≈ 30ms
   scan->setActiveScan(true);
   scan->start(0, nullptr, false);
+  gScanBurstActive = true;
+  gPhaseStartMs = millis();
   _lastScanMs = millis();
+  Serial.println("EyeSync: scan burst started");
 }
 
 void EyeSync::publish(CartoonEye& eye) {
@@ -271,12 +317,40 @@ void EyeSync::update(CartoonEye& eye) {
     }
   }
 
-  if (!following && !gConnecting) {
-    NimBLEScan* scan = NimBLEDevice::getScan();
-    if (!scan->isScanning() && (millis() - _lastScanMs > kScanRestartMs)) {
-      startAdvertising();
-      scan->start(0, nullptr, false);
-      _lastScanMs = millis();
+  // Alternate advertise-only / scan bursts until linked. Continuous high-duty
+  // scan prevents peers from seeing each other's advertisements on ESP32.
+  if (!_connected && !gConnecting) {
+    const uint32_t now = millis();
+    if (gScanBurstActive) {
+      if (now - gPhaseStartMs >= kScanBurstMs) {
+        NimBLEDevice::getScan()->stop();
+        gScanBurstActive = false;
+        gPhaseStartMs = now;
+        ensureAdvertising();
+        Serial.println("EyeSync: advertise-only phase");
+      }
+    } else {
+      if (now - gPhaseStartMs >= kAdvertiseOnlyMs) {
+        ensureAdvertising();
+        startScan();
+      } else {
+        ensureAdvertising();
+      }
     }
+  } else if (_connected) {
+    // Stop scanning once linked; keep advertising if we are the peripheral leader.
+    if (gScanBurstActive) {
+      NimBLEDevice::getScan()->stop();
+      gScanBurstActive = false;
+    }
+    if (!following) {
+      ensureAdvertising();
+    }
+  }
+
+  if (millis() - _lastScanMs >= kStatusLogMs) {
+    _lastScanMs = millis();
+    Serial.printf("EyeSync: status connected=%d leader=%d following=%d scanning=%d\n",
+                  (int)_connected, (int)_isLeader, (int)following, (int)gScanBurstActive);
   }
 }
