@@ -32,6 +32,8 @@ static uint8_t gIncoming[kGazeBytes] = {};
 static bool gConnecting = false;
 static bool gScanBurstActive = false;
 static uint32_t gPhaseStartMs = 0;
+static bool gPendingConnect = false;
+static NimBLEAddress gPendingLeader;
 
 static void packGaze(uint8_t* out, float lookX, float lookY, float blink) {
   auto q15 = [](float v) -> int16_t {
@@ -130,7 +132,7 @@ static void ensureAdvertising() {
   }
 }
 
-static bool connectAsFollower(NimBLEAdvertisedDevice* advertisedDevice) {
+static bool connectAsFollower(const NimBLEAddress& leaderAddr) {
   if (gConnecting || (gClient && gClient->isConnected())) return false;
   gConnecting = true;
 
@@ -142,13 +144,9 @@ static bool connectAsFollower(NimBLEAdvertisedDevice* advertisedDevice) {
     gClient->setClientCallbacks(new ClientCallbacks(), false);
   }
 
-  Serial.printf("EyeSync: connecting to leader %s\n",
-                advertisedDevice->getAddress().toString().c_str());
+  Serial.printf("EyeSync: connecting to leader %s\n", leaderAddr.toString().c_str());
 
-  // Copy address before connect; advertisedDevice may be invalidated after stop.
-  NimBLEAddress addr = advertisedDevice->getAddress();
-
-  if (!gClient->connect(addr, true)) {
+  if (!gClient->connect(leaderAddr, true)) {
     Serial.println("EyeSync: connect failed — will retry");
     gConnecting = false;
     ensureAdvertising();
@@ -197,7 +195,9 @@ class ScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
 #endif
 
     if (!looksLikePeer(advertisedDevice)) return;
-    if (gConnecting || (gClient && gClient->isConnected())) return;
+    if (!advertisedDevice->isConnectable()) return;
+    if (advertisedDevice->getAddress() == NimBLEDevice::getAddress()) return;
+    if (gConnecting || gPendingConnect || (gClient && gClient->isConnected())) return;
 
     const uint8_t* peer = advertisedDevice->getAddress().getNative();
     // Higher MAC connects to lower MAC (lower MAC stays leader/peripheral).
@@ -206,10 +206,11 @@ class ScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
       return;
     }
 
-    Serial.printf("EyeSync: saw peer %s (name='%s') — we are follower\n",
+    Serial.printf("EyeSync: saw peer %s (name='%s') — queue follower connect\n",
                   advertisedDevice->getAddress().toString().c_str(),
                   advertisedDevice->haveName() ? advertisedDevice->getName().c_str() : "");
-    connectAsFollower(advertisedDevice);
+    gPendingLeader = advertisedDevice->getAddress();
+    gPendingConnect = true;
   }
 };
 
@@ -275,7 +276,6 @@ void EyeSync::startScan() {
   scan->start(0, nullptr, false);
   gScanBurstActive = true;
   gPhaseStartMs = millis();
-  _lastScanMs = millis();
   Serial.println("EyeSync: scan burst started");
 }
 
@@ -301,6 +301,13 @@ void EyeSync::applyIncoming(CartoonEye& eye) {
 
 void EyeSync::update(CartoonEye& eye) {
   if (!_started) return;
+
+  // Never connect from the NimBLE scan callback — it runs on the host task and
+  // connect() blocks waiting for GAP events, which deadlocks the stack.
+  if (gPendingConnect && !gConnecting && !(gClient && gClient->isConnected())) {
+    gPendingConnect = false;
+    connectAsFollower(gPendingLeader);
+  }
 
   const bool following = (gClient && gClient->isConnected());
   _connected = gPeerConnected || following;
@@ -348,9 +355,10 @@ void EyeSync::update(CartoonEye& eye) {
     }
   }
 
-  if (millis() - _lastScanMs >= kStatusLogMs) {
-    _lastScanMs = millis();
-    Serial.printf("EyeSync: status connected=%d leader=%d following=%d scanning=%d\n",
-                  (int)_connected, (int)_isLeader, (int)following, (int)gScanBurstActive);
+  if (millis() - _lastStatusMs >= kStatusLogMs) {
+    _lastStatusMs = millis();
+    Serial.printf("EyeSync: status connected=%d leader=%d following=%d scanning=%d pending=%d\n",
+                  (int)_connected, (int)_isLeader, (int)following, (int)gScanBurstActive,
+                  (int)gPendingConnect);
   }
 }
