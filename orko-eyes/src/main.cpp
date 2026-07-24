@@ -81,6 +81,18 @@ void loop() {
   eye.update(now);
   eyeSync.update(eye);
 
+  // Smallest catchlight: red = leader/controller, blue = follower/controlled.
+  // Slow blink while waiting, fast while scanning/connecting, solid once linked.
+  const uint16_t statusColor =
+      eyeSync.isLeader() ? panelColor(0xF800) : panelColor(0x001F);
+  CartoonEye::StatusBlink statusBlink = CartoonEye::StatusBlink::Slow;
+  if (eyeSync.connected()) {
+    statusBlink = CartoonEye::StatusBlink::Solid;
+  } else if (eyeSync.isPairing()) {
+    statusBlink = CartoonEye::StatusBlink::Fast;
+  }
+  eye.setStatusIndicator(statusColor, statusBlink);
+
   if (useCanvas) {
     eye.draw(canvas);
     canvas.pushSprite(0, 0);

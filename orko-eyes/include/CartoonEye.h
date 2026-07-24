@@ -7,6 +7,9 @@
 // Procedural cartoon eye rendered into a sprite / canvas.
 class CartoonEye {
  public:
+  // Blink cadence for the small catchlight used as a pairing-status debug indicator.
+  enum class StatusBlink : uint8_t { Slow, Fast, Solid };
+
   void begin(int width, int height);
   void update(uint32_t nowMs);
   void draw(lgfx::LovyanGFX& dst);
@@ -21,6 +24,9 @@ class CartoonEye {
 
   // Start a blink on the next update (e.g. controller face button / stick click).
   void triggerBlink();
+
+  // Color + blink the smallest pupil catchlight for sync debug (leader/follower).
+  void setStatusIndicator(uint16_t color, StatusBlink blink);
 
   float lookX() const { return _lookX; }
   float lookY() const { return _lookY; }
@@ -59,6 +65,10 @@ class CartoonEye {
   bool _blinking = false;
 
   bool _remoteControl = false;
+
+  uint16_t _statusColor = panelColor(0xF800);  // red until role is known
+  StatusBlink _statusBlink = StatusBlink::Slow;
+  bool statusDotVisible(uint32_t nowMs) const;
 
   // Logical palette — panelColor() compensates for IPS RGB565 inversion on this display.
   uint16_t _bg        = panelColor(0x0000);  // black

@@ -312,6 +312,8 @@ void EyeSync::update(CartoonEye& eye) {
   const bool following = (gClient && gClient->isConnected());
   _connected = gPeerConnected || following;
   _isLeader = !following;
+  // Fast-blink while actively hunting or connecting; advertise-only waits stay slow.
+  _pairing = !_connected && (gConnecting || gPendingConnect || gScanBurstActive);
 
   if (following) {
     eye.setRemoteControl(true);

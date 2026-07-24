@@ -79,6 +79,18 @@ void CartoonEye::triggerBlink() {
   _blinkDurationMs = 140 + random(80);
 }
 
+void CartoonEye::setStatusIndicator(uint16_t color, StatusBlink blink) {
+  _statusColor = color;
+  _statusBlink = blink;
+}
+
+bool CartoonEye::statusDotVisible(uint32_t nowMs) const {
+  if (_statusBlink == StatusBlink::Solid) return true;
+  // Slow ~1 Hz, fast ~5 Hz — half-period on, half off.
+  const uint32_t periodMs = (_statusBlink == StatusBlink::Fast) ? 200 : 1000;
+  return ((nowMs / (periodMs / 2)) & 1u) == 0u;
+}
+
 void CartoonEye::update(uint32_t nowMs) {
   if (_remoteControl) {
     return;
@@ -160,8 +172,12 @@ void CartoonEye::draw(lgfx::LovyanGFX& dst) {
   const int hy = pupilY - pupilR / 2 - 6;
   const int hiBig = pupilR / 3 > 3 ? pupilR / 3 : 3;
   const int hiSmall = pupilR / 5 > 2 ? pupilR / 5 : 2;
+  const int hiSmallX = hx + pupilR / 2 + 2;
+  const int hiSmallY = hy + pupilR / 2 + 4;
+  const uint16_t statusDot =
+      statusDotVisible(millis()) ? _statusColor : _pupil;
   dst.fillCircle(hx, hy, hiBig, _highlight);
-  dst.fillCircle(hx + pupilR / 2 + 2, hy + pupilR / 2 + 4, hiSmall, _highlight);
+  dst.fillCircle(hiSmallX, hiSmallY, hiSmall, statusDot);
 
   if (_blink > 0.01f) {
     const int closePx = (int)(_blink * (eyeR * 2 + 8));
@@ -180,6 +196,7 @@ void CartoonEye::draw(lgfx::LovyanGFX& dst) {
       dst.fillCircle(pupilX, pupilY, innerR, _irisInner);
       dst.fillCircle(pupilX, pupilY, pupilR, _pupil);
       dst.fillCircle(hx, hy, hiBig, _highlight);
+      dst.fillCircle(hiSmallX, hiSmallY, hiSmall, statusDot);
       dst.clearClipRect();
     }
   }
