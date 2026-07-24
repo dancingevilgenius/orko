@@ -14,6 +14,8 @@ class EyeSync {
 
   bool connected() const { return _connected; }
   bool isLeader() const { return _isLeader; }
+  // True while a follower connect is queued or in progress (fast-blink debug).
+  bool isPairing() const { return _pairing; }
 
  private:
   void startAdvertising();
@@ -25,6 +27,7 @@ class EyeSync {
   bool _started = false;
   bool _connected = false;
   bool _isLeader = true;
+  bool _pairing = false;
   uint32_t _lastPublishMs = 0;
   uint32_t _lastStatusMs = 0;
   uint8_t _localMac[6] = {};
