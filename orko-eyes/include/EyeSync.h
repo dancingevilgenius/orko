@@ -26,6 +26,6 @@ class EyeSync {
   bool _connected = false;
   bool _isLeader = true;
   uint32_t _lastPublishMs = 0;
-  uint32_t _lastScanMs = 0;
+  uint32_t _lastStatusMs = 0;
   uint8_t _localMac[6] = {};
 };
