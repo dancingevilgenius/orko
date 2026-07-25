@@ -47,7 +47,7 @@ void CartoonEye::pickNextBlink(uint32_t nowMs) {
 }
 
 void CartoonEye::lookAt(float x, float y, bool active) {
-  if (_remoteControl) return;
+  if (_remoteControl || _hold) return;
 
   _touchSteer = active;
   if (!active) return;
@@ -72,11 +72,58 @@ void CartoonEye::applyRemote(float lookX, float lookY, float blink) {
   _blinking = blink > 0.01f;
 }
 
-void CartoonEye::triggerBlink() {
-  if (_remoteControl || _blinking) return;
+void CartoonEye::applyRemoteGaze(float lookX, float lookY) {
+  _lookX = lookX;
+  _lookY = lookY;
+}
+
+void CartoonEye::scheduleBlink(uint32_t atMs, uint16_t durationMs) {
+  if (_blinking) return;
+  _blinkScheduled = true;
+  _blinkScheduledAtMs = atMs;
+  _blinkScheduledDurationMs = durationMs ? durationMs : 160;
+}
+
+void CartoonEye::startScheduledBlink(uint32_t nowMs) {
+  if (!_blinkScheduled) return;
+
+  const int32_t late = (int32_t)(nowMs - _blinkScheduledAtMs);
+  if (late < 0) return;  // still ahead of the shared instant
+
+  _blinkScheduled = false;
+  if (_blinking) return;
+  if (late >= (int32_t)_blinkScheduledDurationMs) return;  // arrived too late to play
+
   _blinking = true;
-  _blinkStartMs = millis();
-  _blinkDurationMs = 140 + random(80);
+  // Anchor to the agreed instant rather than this frame, so a late frame shows
+  // the blink already part-way through instead of restarting it.
+  _blinkStartMs = _blinkScheduledAtMs;
+  _blinkDurationMs = _blinkScheduledDurationMs;
+}
+
+void CartoonEye::triggerBlink() {
+  if (_remoteControl || _hold || _blinking || _blinkScheduled) return;
+  scheduleBlink(millis() + kBlinkLeadMs, 140 + random(80));
+}
+
+void CartoonEye::setHold(bool on) {
+  if (_hold == on) return;
+  _hold = on;
+  if (on) {
+    _touchSteer = false;
+    _blinkScheduled = false;
+    return;
+  }
+  // Resume idle animation from wherever the hold left the gaze.
+  const uint32_t now = millis();
+  _lookFromX = _lookX;
+  _lookFromY = _lookY;
+  _lookToX = _lookX;
+  _lookToY = _lookY;
+  _lookStartMs = now;
+  _lookDurationMs = 1;
+  _nextLookMs = now + 300;
+  pickNextBlink(now);
 }
 
 void CartoonEye::setStatusIndicator(uint16_t color, StatusBlink blink) {
@@ -91,8 +138,39 @@ bool CartoonEye::statusDotVisible(uint32_t nowMs) const {
   return ((nowMs / (periodMs / 2)) & 1u) == 0u;
 }
 
+void CartoonEye::advanceBlink(uint32_t nowMs) {
+  if (!_blinking) return;
+
+  float u = (nowMs - _blinkStartMs) / (float)_blinkDurationMs;
+  if (u >= 1.0f) {
+    _blink = 0.0f;
+    _blinking = false;
+    pickNextBlink(nowMs);
+    if (random(100) < 18) {
+      _nextBlinkMs = nowMs + 120 + random(80);
+    }
+  } else if (u < 0.45f) {
+    _blink = easeInOut(u / 0.45f);
+  } else {
+    _blink = 1.0f - easeInOut((u - 0.45f) / 0.55f);
+  }
+}
+
 void CartoonEye::update(uint32_t nowMs) {
   if (_remoteControl) {
+    // Gaze is streamed from the leader, but the blink plays from the shared
+    // schedule locally so it is not delayed by the radio round trip.
+    startScheduledBlink(nowMs);
+    advanceBlink(nowMs);
+    return;
+  }
+
+  if (_hold) {
+    // Settle to center and start no new motion; an in-flight blink still
+    // finishes so the lid cannot stick part-closed.
+    _lookX += (0.0f - _lookX) * 0.15f;
+    _lookY += (0.0f - _lookY) * 0.15f;
+    advanceBlink(nowMs);
     return;
   }
 
@@ -108,27 +186,14 @@ void CartoonEye::update(uint32_t nowMs) {
     _lookY = _lookFromY + (_lookToY - _lookFromY) * t;
   }
 
-  if (!_blinking && nowMs >= _nextBlinkMs) {
-    _blinking = true;
-    _blinkStartMs = nowMs;
-    _blinkDurationMs = 140 + random(80);
+  // Announce the blink ahead of time instead of starting it now: the peer needs
+  // those milliseconds to hear about it and close its lid on the same beat.
+  if (!_blinking && !_blinkScheduled && nowMs >= _nextBlinkMs) {
+    scheduleBlink(nowMs + kBlinkLeadMs, 140 + random(80));
   }
 
-  if (_blinking) {
-    float u = (nowMs - _blinkStartMs) / (float)_blinkDurationMs;
-    if (u >= 1.0f) {
-      _blink = 0.0f;
-      _blinking = false;
-      pickNextBlink(nowMs);
-      if (random(100) < 18) {
-        _nextBlinkMs = nowMs + 120 + random(80);
-      }
-    } else if (u < 0.45f) {
-      _blink = easeInOut(u / 0.45f);
-    } else {
-      _blink = 1.0f - easeInOut((u - 0.45f) / 0.55f);
-    }
-  }
+  startScheduledBlink(nowMs);
+  advanceBlink(nowMs);
 }
 
 void CartoonEye::draw(lgfx::LovyanGFX& dst) {

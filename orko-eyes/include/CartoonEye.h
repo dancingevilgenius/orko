@@ -25,8 +25,28 @@ class CartoonEye {
   bool remoteControl() const { return _remoteControl; }
   void applyRemote(float lookX, float lookY, float blink);
 
+  // Gaze only. The blink is driven by the shared schedule below so it is not
+  // dragged behind by link latency.
+  void applyRemoteGaze(float lookX, float lookY);
+
+  // Blink starting at a specific local millisecond. Both eyes agree on the
+  // instant, so each animates the same lid position at the same moment even
+  // though their render frames are not aligned.
+  void scheduleBlink(uint32_t atMs, uint16_t durationMs);
+  bool blinkScheduled() const { return _blinkScheduled; }
+  uint32_t blinkScheduledAtMs() const { return _blinkScheduledAtMs; }
+  uint16_t blinkScheduledDurationMs() const { return _blinkScheduledDurationMs; }
+
+  // How far ahead a blink is announced, giving the peer time to hear about it.
+  static constexpr uint32_t kBlinkLeadMs = 180;
+
   // Start a blink on the next update (e.g. controller face button / stick click).
   void triggerBlink();
+
+  // Hold a still, centered pose (no idle gaze, no new blinks). Used while the
+  // pair is unlinked so two eyes cannot drift into mismatched motion.
+  void setHold(bool on);
+  bool held() const { return _hold; }
 
   // Color + blink the smallest pupil catchlight for sync debug (leader/follower).
   void setStatusIndicator(uint16_t color, StatusBlink blink);
@@ -38,6 +58,8 @@ class CartoonEye {
  private:
   void pickNextLook(uint32_t nowMs);
   void pickNextBlink(uint32_t nowMs);
+  void advanceBlink(uint32_t nowMs);
+  void startScheduledBlink(uint32_t nowMs);
   float easeInOut(float t) const;
 
   int _w = 240;
@@ -67,9 +89,14 @@ class CartoonEye {
   uint32_t _nextBlinkMs = 0;
   bool _blinking = false;
 
-  bool _remoteControl = false;
+  bool _blinkScheduled = false;
+  uint32_t _blinkScheduledAtMs = 0;
+  uint16_t _blinkScheduledDurationMs = 160;
 
-  uint16_t _statusColor = panelColor(0xF800);  // red until role is known
+  bool _remoteControl = false;
+  bool _hold = false;
+
+  uint16_t _statusColor = panelColor(0x3800);  // dim red until role is known
   StatusBlink _statusBlink = StatusBlink::Slow;
   bool statusDotVisible(uint32_t nowMs) const;
 

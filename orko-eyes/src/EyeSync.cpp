@@ -8,6 +8,7 @@
 #include <NimBLEDevice.h>
 #include <nimble/nimble/include/nimble/hci_common.h>
 #include <Arduino.h>
+#include <esp_system.h>
 #include <stdarg.h>
 #include <string.h>
 #include <string>
@@ -17,8 +18,22 @@ namespace {
 static NimBLEUUID SERVICE_UUID("7f2a0001-8c4e-4f1b-9a6d-12ab34cd5601");
 static NimBLEUUID GAZE_UUID("7f2a0002-8c4e-4f1b-9a6d-12ab34cd5601");
 
-static constexpr size_t kGazeBytes = 6;
+// Leader -> follower state, 14 bytes (fits the default 23-byte ATT MTU):
+//   [0]     'G'
+//   [1]     blink sequence
+//   [2..3]  lookX  int16 q15
+//   [4..5]  lookY  int16 q15
+//   [6..7]  ms until the scheduled blink (kNoBlink when none)
+//   [8..9]  blink duration ms
+//   [10..11] echoed probe token
+//   [12..13] ms the leader held that probe before echoing
+// Follower -> leader probe, 4 bytes: 'P', reserved, token lo, token hi.
+static constexpr size_t kGazeBytes = 14;
+static constexpr size_t kProbeBytes = 4;
+static constexpr uint16_t kNoBlink = 0xFFFF;
 static constexpr uint32_t kPublishIntervalMs = 33;    // ~30 Hz
+static constexpr uint32_t kProbeIntervalMs = 750;
+static constexpr uint32_t kMaxOneWayMs = 150;
 static constexpr uint32_t kStatusMs = 4000;
 static constexpr uint32_t kConnectRetryMs = 1500;
 
@@ -50,6 +65,12 @@ static volatile bool gPeerConnected = false;
 static volatile bool gHaveIncoming = false;
 static uint8_t gIncoming[kGazeBytes] = {};
 static bool gConnecting = false;
+// Leader-side: pending echo of the follower's latency probe.
+static volatile uint16_t gProbeToken = 0;
+static volatile uint32_t gProbeRecvMs = 0;
+static volatile bool gProbePending = false;
+static uint8_t gBlinkSeq = 0;
+static uint32_t gAnnouncedBlinkAtMs = 0;
 static volatile bool gPendingConnect = false;
 static uint32_t gNextConnectMs = 0;
 static NimBLEAddress gPendingLeader;
@@ -62,29 +83,23 @@ static void notePeerMac(const uint8_t* peer) {
   gPeerMacKnown = true;
 }
 
-static void packGaze(uint8_t* out, float lookX, float lookY, float blink) {
-  auto q15 = [](float v) -> int16_t {
-    if (v < -1.0f) v = -1.0f;
-    if (v > 1.0f) v = 1.0f;
-    return (int16_t)(v * 32767.0f);
-  };
-  int16_t x = q15(lookX);
-  int16_t y = q15(lookY);
-  uint8_t b = (uint8_t)((blink < 0.0f ? 0.0f : (blink > 1.0f ? 1.0f : blink)) * 255.0f);
-  out[0] = (uint8_t)(x & 0xFF);
-  out[1] = (uint8_t)((x >> 8) & 0xFF);
-  out[2] = (uint8_t)(y & 0xFF);
-  out[3] = (uint8_t)((y >> 8) & 0xFF);
-  out[4] = b;
-  out[5] = 0;
+static void putU16(uint8_t* out, uint16_t v) {
+  out[0] = (uint8_t)(v & 0xFF);
+  out[1] = (uint8_t)(v >> 8);
 }
 
-static void unpackGaze(const uint8_t* in, float& lookX, float& lookY, float& blink) {
-  int16_t x = (int16_t)(in[0] | (in[1] << 8));
-  int16_t y = (int16_t)(in[2] | (in[3] << 8));
-  lookX = x / 32767.0f;
-  lookY = y / 32767.0f;
-  blink = in[4] / 255.0f;
+static uint16_t getU16(const uint8_t* in) {
+  return (uint16_t)(in[0] | ((uint16_t)in[1] << 8));
+}
+
+static int16_t toQ15(float v) {
+  if (v < -1.0f) v = -1.0f;
+  if (v > 1.0f) v = 1.0f;
+  return (int16_t)(v * 32767.0f);
+}
+
+static float fromQ15(uint16_t raw) {
+  return (int16_t)raw / 32767.0f;
 }
 
 static int cmpMac(const uint8_t* a, const uint8_t* b) {
@@ -138,6 +153,10 @@ static void ensureAdvertising() {
 
 class ServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer* server) override {
+    // Already the central in a pair: ignore a stray inbound link so it cannot
+    // overwrite the elected peer MAC and flip our role.
+    if (gClient && gClient->isConnected()) return;
+
     gPeerConnected = true;
     // Peripheral link means we won MAC election (lower MAC).
     if (server && server->getConnectedCount() > 0) {
@@ -179,9 +198,12 @@ class ClientCallbacks : public NimBLEClientCallbacks {
 class GazeCallbacks : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* chr) override {
     std::string v = chr->getValue();
-    if (v.size() >= kGazeBytes) {
-      memcpy((void*)gIncoming, v.data(), kGazeBytes);
-      gHaveIncoming = true;
+    // Latency probe from the follower; echoed on the next state packet along
+    // with how long we sat on it, so the follower can subtract our delay.
+    if (v.size() >= kProbeBytes && v[0] == 'P') {
+      gProbeToken = getU16(reinterpret_cast<const uint8_t*>(v.data()) + 2);
+      gProbeRecvMs = millis();
+      gProbePending = true;
     }
   }
 };
@@ -212,6 +234,9 @@ static bool connectAsFollower(const NimBLEAddress& leaderAddr) {
     gClient->setClientCallbacks(new ClientCallbacks(), false);
     // Bounded so a bad attempt cannot stall the render loop for long.
     gClient->setConnectTimeout(6);
+    // 7.5-15ms connection interval: a packet waits less for its slot, which
+    // shrinks the spread on the one-way latency estimate the blinks rely on.
+    gClient->setConnectionParams(6, 12, 0, 400);
   }
 
   esLog("Connecting to master...");
@@ -361,24 +386,95 @@ void EyeSync::startScan() {
   }
 }
 
-void EyeSync::publish(CartoonEye& eye) {
+void EyeSync::publish(CartoonEye& eye, uint32_t nowMs) {
   if (!gGazeChar) return;
-  uint8_t buf[kGazeBytes];
-  packGaze(buf, eye.lookX(), eye.lookY(), eye.blink());
+
+  uint16_t msUntilBlink = kNoBlink;
+  uint16_t blinkDuration = 0;
+  if (eye.blinkScheduled()) {
+    const uint32_t at = eye.blinkScheduledAtMs();
+    if (at != gAnnouncedBlinkAtMs) {
+      gAnnouncedBlinkAtMs = at;
+      gBlinkSeq++;
+    }
+    const int32_t remaining = (int32_t)(at - nowMs);
+    msUntilBlink = (uint16_t)(remaining <= 0 ? 0 : (remaining > 60000 ? 60000 : remaining));
+    blinkDuration = eye.blinkScheduledDurationMs();
+  }
+
+  uint16_t echoToken = 0;
+  uint16_t holdMs = 0;
+  if (gProbePending) {
+    gProbePending = false;
+    echoToken = gProbeToken;
+    const uint32_t held = nowMs - gProbeRecvMs;
+    holdMs = (uint16_t)(held > 60000 ? 60000 : held);
+  }
+
+  uint8_t buf[kGazeBytes] = {};
+  buf[0] = 'G';
+  buf[1] = gBlinkSeq;
+  putU16(buf + 2, (uint16_t)toQ15(eye.lookX()));
+  putU16(buf + 4, (uint16_t)toQ15(eye.lookY()));
+  putU16(buf + 6, msUntilBlink);
+  putU16(buf + 8, blinkDuration);
+  putU16(buf + 10, echoToken);
+  putU16(buf + 12, holdMs);
+
   gGazeChar->setValue(buf, kGazeBytes);
   gGazeChar->notify();
+}
+
+void EyeSync::sendLatencyProbe(uint32_t nowMs) {
+  if (!gRemoteGaze) return;
+  // One probe per interval. An unanswered probe simply ages out and the next
+  // token supersedes it.
+  if ((nowMs - _probeSentMs) < kProbeIntervalMs) return;
+
+  if (++_probeToken == 0) _probeToken = 1;
+  uint8_t probe[kProbeBytes] = {'P', 0, 0, 0};
+  putU16(probe + 2, _probeToken);
+  // Write without response: nothing should sit between send and echo.
+  if (gRemoteGaze->writeValue(probe, kProbeBytes, false)) {
+    _probeSentMs = nowMs;
+    _probeOutstanding = true;
+  }
 }
 
 void EyeSync::applyIncoming(CartoonEye& eye) {
   if (!gHaveIncoming) return;
   gHaveIncoming = false;
-  float lx, ly, bl;
-  uint8_t copy[kGazeBytes];
+
+  uint8_t p[kGazeBytes];
   noInterrupts();
-  memcpy(copy, (const void*)gIncoming, kGazeBytes);
+  memcpy(p, (const void*)gIncoming, kGazeBytes);
   interrupts();
-  unpackGaze(copy, lx, ly, bl);
-  eye.applyRemote(lx, ly, bl);
+  if (p[0] != 'G') return;
+
+  const uint32_t now = millis();
+
+  // Round trip minus the leader's own hold time gives one-way flight time.
+  const uint16_t echoToken = getU16(p + 10);
+  if (_probeOutstanding && echoToken != 0 && echoToken == _probeToken) {
+    _probeOutstanding = false;
+    const uint32_t rtt = now - _probeSentMs;
+    int32_t oneWay = ((int32_t)rtt - (int32_t)getU16(p + 12)) / 2;
+    if (oneWay < 0) oneWay = 0;
+    if (oneWay > (int32_t)kMaxOneWayMs) oneWay = kMaxOneWayMs;
+    // Smoothed: a single sample rides on whatever connection event it landed in.
+    _oneWayMs = _oneWayMs ? ((_oneWayMs * 3 + (uint32_t)oneWay) / 4) : (uint32_t)oneWay;
+  }
+
+  eye.applyRemoteGaze(fromQ15(getU16(p + 2)), fromQ15(getU16(p + 4)));
+
+  const uint16_t msUntilBlink = getU16(p + 6);
+  if (msUntilBlink != kNoBlink && p[1] != _lastBlinkSeq) {
+    _lastBlinkSeq = p[1];
+    // This packet left the leader _oneWayMs ago, so the agreed instant is that
+    // much nearer than the countdown claims.
+    const int32_t at = (int32_t)now + (int32_t)msUntilBlink - (int32_t)_oneWayMs;
+    eye.scheduleBlink((uint32_t)at, getU16(p + 8));
+  }
 }
 
 void EyeSync::update(CartoonEye& eye) {
@@ -419,11 +515,20 @@ void EyeSync::update(CartoonEye& eye) {
   if (following) {
     eye.setRemoteControl(true);
     applyIncoming(eye);
+    sendLatencyProbe(now);
   } else {
     eye.setRemoteControl(false);
-    if (_connected && (now - _lastPublishMs >= kPublishIntervalMs)) {
-      _lastPublishMs = now;
-      publish(eye);
+    _probeOutstanding = false;
+    _lastBlinkSeq = 0xFFFF;
+    if (_connected) {
+      // A queued blink or a probe awaiting echo is time-critical; ordinary gaze
+      // can wait for the next slot.
+      const bool urgent = gProbePending || (eye.blinkScheduled() &&
+                                            eye.blinkScheduledAtMs() != gAnnouncedBlinkAtMs);
+      if (urgent || (now - _lastPublishMs >= kPublishIntervalMs)) {
+        _lastPublishMs = now;
+        publish(eye, now);
+      }
     }
   }
 
@@ -438,8 +543,11 @@ void EyeSync::update(CartoonEye& eye) {
     if (scanning) {
       scan->stop();
     }
-    if (!following) {
-      ensureAdvertising();
+    // Neither role needs to stay discoverable once linked, and staying visible
+    // invites a stranger to open a second link. Disconnect handlers and the
+    // branch above bring advertising back if the pair breaks.
+    if (NimBLEDevice::getAdvertising()->isAdvertising()) {
+      NimBLEDevice::stopAdvertising();
     }
   }
 
@@ -449,12 +557,16 @@ void EyeSync::update(CartoonEye& eye) {
       esLog("Seen %lu ads, %lu from eye",
             (unsigned long)gScanHitCount, (unsigned long)gPeerHitCount);
     }
+    // heap/min included so a slow leak shows up before it aborts the firmware.
     Serial.printf(
         "EyeSync: connected=%d roleKnown=%d leader=%d following=%d scanning=%d "
-        "pending=%d adv=%d scanHits=%lu peerHits=%lu\n",
+        "pending=%d adv=%d scanHits=%lu peerHits=%lu lat=%lums heap=%lu min=%lu\n",
         (int)_connected, (int)_roleKnown, (int)_isLeader, (int)following,
         (int)scanning, (int)gPendingConnect,
         (int)NimBLEDevice::getAdvertising()->isAdvertising(),
-        (unsigned long)gScanHitCount, (unsigned long)gPeerHitCount);
+        (unsigned long)gScanHitCount, (unsigned long)gPeerHitCount,
+        (unsigned long)_oneWayMs,
+        (unsigned long)esp_get_free_heap_size(),
+        (unsigned long)esp_get_minimum_free_heap_size());
   }
 }

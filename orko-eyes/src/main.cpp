@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <esp_system.h>
 #include <string.h>
 #include "OrkoDisplay.h"
 #include "CartoonEye.h"
@@ -194,28 +195,48 @@ static void updatePairUi(const EyeSync& sync, uint32_t now) {
       }
       break;
     case PairUi::Done:
-      if (!sync.connected()) {
-        pairUi = PairUi::Looking;
-        pairUiSinceMs = now;
-      }
+      // Terminal on purpose: once the eyes have met, a dropped link re-pairs
+      // silently behind the eye rather than throwing the boot screens back up.
       break;
   }
 }
 
-static void showBootSplash(lgfx::LovyanGFX& dst) {
+// Why the chip came up. Distinguishes a firmware crash from a host/USB reset or
+// a power dip, which the serial log cannot show once the link itself resets.
+static const char* resetReasonName() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:   return "power-on";
+    case ESP_RST_EXT:       return "external pin";
+    case ESP_RST_SW:        return "software";
+    case ESP_RST_PANIC:     return "PANIC/crash";
+    case ESP_RST_INT_WDT:   return "int watchdog";
+    case ESP_RST_TASK_WDT:  return "task watchdog";
+    case ESP_RST_WDT:       return "watchdog";
+    case ESP_RST_DEEPSLEEP: return "deep sleep";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT";
+    case ESP_RST_SDIO:      return "sdio";
+    default:                return "unknown";
+  }
+}
+
+static void showBootSplash(lgfx::LovyanGFX& dst, const char* resetReason) {
   dst.fillScreen(panelColor(0x0000));
   dst.setFont(&fonts::Font4);
   dst.setTextSize(1);
   dst.setTextColor(panelColor(0xFFFF), panelColor(0x0000));
   dst.setTextWrap(true);
-  dst.setCursor(8, 28);
+  dst.setCursor(8, 16);
+  dst.println("Reset:");
+  dst.println(resetReason);
+  dst.println();
   dst.println("Build");
   dst.println(ORKO_BUILD_DATE);
   dst.println();
-  dst.println("Commit");
   dst.println(ORKO_GIT_COMMIT_MSG);
 
-  Serial.printf("Boot splash: %s | %s\n", ORKO_BUILD_DATE, ORKO_GIT_COMMIT_MSG);
+  Serial.printf("Boot: reset=%s heap=%lu | %s | %s\n", resetReason,
+                (unsigned long)esp_get_free_heap_size(), ORKO_BUILD_DATE,
+                ORKO_GIT_COMMIT_MSG);
   delay(10000);
   dst.fillScreen(panelColor(0x0000));
 }
@@ -224,11 +245,13 @@ void setup() {
   Serial.begin(115200);
   delay(200);
 
+  const char* resetReason = resetReasonName();
+
   display.init();
   display.setRotation(2);  // portrait 180°; matches current LCD mount
   display.setBrightness(200);
   display.fillScreen(panelColor(TFT_BLACK));
-  showBootSplash(display);
+  showBootSplash(display, resetReason);
 
   canvas.setColorDepth(16);
   useCanvas = canvas.createSprite(LCD_WIDTH, LCD_HEIGHT);
@@ -241,6 +264,13 @@ void setup() {
   buildSpinSprite();
 
   eyeSync.setLogSink(pushMessage);
+  // Keep the restart cause on the pairing screen too, in case the splash was
+  // missed: a repeat offender shows up here every time it comes back.
+  {
+    char line[kMsgLen];
+    snprintf(line, sizeof(line), "Reset: %s", resetReason);
+    pushMessage(line);
+  }
   eyeSync.begin();
 
 #if ORKO_ENABLE_EXTERNAL_INPUT
@@ -281,6 +311,9 @@ void loop() {
 
   eye.update(now);
   eyeSync.update(eye);
+  // Unlinked eyes would each wander on their own, so park them centered and
+  // still until the link is back. The catchlight keeps reporting sync state.
+  eye.setHold(!eyeSync.connected());
   updatePairUi(eyeSync, now);
 
   // Pairing screen composited off-screen and blitted once, so text and spinner
@@ -302,7 +335,8 @@ void loop() {
   // connecting, solid once linked.
   uint16_t statusColor = panelColor(0xFFDE);  // unknown role
   if (eyeSync.roleKnown()) {
-    statusColor = eyeSync.isLeader() ? panelColor(0xF800) : panelColor(0x001F);
+    // Deliberately dim: this is a debug tell, not part of the look.
+    statusColor = eyeSync.isLeader() ? panelColor(0x3800) : panelColor(0x001F);
   }
   CartoonEye::StatusBlink statusBlink = CartoonEye::StatusBlink::Slow;
   if (eyeSync.connected()) {
@@ -319,5 +353,22 @@ void loop() {
     eye.draw(display);
   }
 
-  delay(16);
+  // Frame rate bounds how tightly a shared blink instant can actually be shown,
+  // so report it next to the link latency.
+  static uint32_t frameCount = 0;
+  static uint32_t frameWindowMs = 0;
+  frameCount++;
+  if (now - frameWindowMs >= 4000) {
+    Serial.printf("Render: %lu fps, blink lead %lums, link %lums\n",
+                  (unsigned long)(frameCount * 1000UL / (now - frameWindowMs)),
+                  (unsigned long)CartoonEye::kBlinkLeadMs,
+                  (unsigned long)eyeSync.linkLatencyMs());
+    frameCount = 0;
+    frameWindowMs = now;
+  }
+
+  // The panel push already paces this loop at ~30ms; an extra idle delay only
+  // widens the window in which two eyes can be showing different lid positions.
+  // Yield just long enough for the BLE host task.
+  delay(1);
 }

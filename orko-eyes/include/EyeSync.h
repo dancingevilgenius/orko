@@ -26,11 +26,16 @@ class EyeSync {
   // True while a follower connect is queued or in progress (fast-blink debug).
   bool isPairing() const { return _pairing; }
 
+  // Measured one-way link latency, used to align blinks. 0 until a follower has
+  // completed its first round-trip probe.
+  uint32_t linkLatencyMs() const { return _oneWayMs; }
+
  private:
   void startAdvertising();
   void startScan();
-  void publish(CartoonEye& eye);
+  void publish(CartoonEye& eye, uint32_t nowMs);
   void applyIncoming(CartoonEye& eye);
+  void sendLatencyProbe(uint32_t nowMs);
 
   bool _started = false;
   bool _connected = false;
@@ -40,4 +45,11 @@ class EyeSync {
   uint32_t _lastPublishMs = 0;
   uint32_t _lastStatusMs = 0;
   uint8_t _localMac[6] = {};
+
+  // Follower-side clock alignment.
+  uint32_t _oneWayMs = 0;
+  uint32_t _probeSentMs = 0;
+  uint16_t _probeToken = 0;
+  bool _probeOutstanding = false;
+  uint16_t _lastBlinkSeq = 0xFFFF;  // never matches a uint8 sequence
 };
