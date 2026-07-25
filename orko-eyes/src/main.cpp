@@ -3,6 +3,7 @@
 #include "CartoonEye.h"
 #include "BoardConfig.h"
 #include "EyeSync.h"
+#include "BuildInfo.h"
 
 #if ORKO_ENABLE_EXTERNAL_INPUT
 #include "input/InputRouter.h"
@@ -23,6 +24,23 @@ QwiicJoystickSource qwiicStick;
 bool prevBlinkPressed = false;
 #endif
 
+static void showBootSplash(lgfx::LovyanGFX& dst) {
+  dst.fillScreen(panelColor(0x0000));
+  dst.setFont(&fonts::Font2);
+  dst.setTextColor(panelColor(0xFFFF), panelColor(0x0000));
+  dst.setTextWrap(true);
+  dst.setCursor(12, 40);
+  dst.println("Build");
+  dst.println(ORKO_BUILD_DATE);
+  dst.println();
+  dst.println("Commit");
+  dst.println(ORKO_GIT_COMMIT_MSG);
+
+  Serial.printf("Boot splash: %s | %s\n", ORKO_BUILD_DATE, ORKO_GIT_COMMIT_MSG);
+  delay(3000);
+  dst.fillScreen(panelColor(0x0000));
+}
+
 void setup() {
   Serial.begin(115200);
   delay(200);
@@ -31,6 +49,7 @@ void setup() {
   display.setRotation(0);  // portrait; USB toward bottom on ES3C28P
   display.setBrightness(200);
   display.fillScreen(panelColor(TFT_BLACK));
+  showBootSplash(display);
 
   canvas.setColorDepth(16);
   useCanvas = canvas.createSprite(LCD_WIDTH, LCD_HEIGHT);
