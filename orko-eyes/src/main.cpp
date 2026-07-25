@@ -81,10 +81,13 @@ void loop() {
   eye.update(now);
   eyeSync.update(eye);
 
-  // Smallest catchlight: red = leader/controller, blue = follower/controlled.
-  // Slow blink while waiting, fast while scanning/connecting, solid once linked.
-  const uint16_t statusColor =
-      eyeSync.isLeader() ? panelColor(0xF800) : panelColor(0x001F);
+  // Smallest catchlight: warm white until peer seen, then red=leader / blue=follower
+  // (elected by lower BLE MAC). Slow blink while waiting, fast while scanning /
+  // connecting, solid once linked.
+  uint16_t statusColor = panelColor(0xFFDE);  // unknown role
+  if (eyeSync.roleKnown()) {
+    statusColor = eyeSync.isLeader() ? panelColor(0xF800) : panelColor(0x001F);
+  }
   CartoonEye::StatusBlink statusBlink = CartoonEye::StatusBlink::Slow;
   if (eyeSync.connected()) {
     statusBlink = CartoonEye::StatusBlink::Solid;
