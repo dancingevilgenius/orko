@@ -26,10 +26,11 @@ bool prevBlinkPressed = false;
 
 static void showBootSplash(lgfx::LovyanGFX& dst) {
   dst.fillScreen(panelColor(0x0000));
-  dst.setFont(&fonts::Font2);
+  dst.setFont(&fonts::Font4);
+  dst.setTextSize(1);
   dst.setTextColor(panelColor(0xFFFF), panelColor(0x0000));
   dst.setTextWrap(true);
-  dst.setCursor(12, 40);
+  dst.setCursor(8, 28);
   dst.println("Build");
   dst.println(ORKO_BUILD_DATE);
   dst.println();
@@ -37,7 +38,7 @@ static void showBootSplash(lgfx::LovyanGFX& dst) {
   dst.println(ORKO_GIT_COMMIT_MSG);
 
   Serial.printf("Boot splash: %s | %s\n", ORKO_BUILD_DATE, ORKO_GIT_COMMIT_MSG);
-  delay(3000);
+  delay(10000);
   dst.fillScreen(panelColor(0x0000));
 }
 
@@ -46,7 +47,7 @@ void setup() {
   delay(200);
 
   display.init();
-  display.setRotation(0);  // portrait; USB toward bottom on ES3C28P
+  display.setRotation(2);  // portrait 180°; matches current LCD mount
   display.setBrightness(200);
   display.fillScreen(panelColor(TFT_BLACK));
   showBootSplash(display);
