@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <string.h>
 #include "OrkoDisplay.h"
 #include "CartoonEye.h"
 #include "BoardConfig.h"
@@ -36,43 +37,103 @@ enum class PairUi : uint8_t {
 };
 
 static PairUi pairUi = PairUi::Looking;
-static PairUi pairUiDrawn = PairUi::Done;  // force first draw
 static uint32_t pairUiSinceMs = 0;
 static constexpr uint32_t kPairMsgMs = 2000;
 
-static constexpr int kSpinSize = 96;
+// ---- Queued diagnostics -----------------------------------------------------
+// BLE callbacks run on the NimBLE host task, so messages are queued under a
+// spinlock and revealed one at a time by the render loop. Nothing flashes past:
+// each line stays up for at least kMsgDwellMs.
+static constexpr uint8_t kMsgLen = 40;
+static constexpr uint8_t kMsgQueueLen = 24;
+static constexpr uint8_t kMsgVisible = 7;
+static constexpr uint32_t kMsgDwellMs = 1200;
+
+static char msgQueue[kMsgQueueLen][kMsgLen];
+static uint8_t msgHead = 0;
+static uint8_t msgTail = 0;
+static char msgLastQueued[kMsgLen] = {};
+static portMUX_TYPE msgMux = portMUX_INITIALIZER_UNLOCKED;
+
+static char msgLines[kMsgVisible][kMsgLen];
+static uint8_t msgLineCount = 0;
+static uint32_t msgLastRevealMs = 0;
+
+static void pushMessage(const char* text) {
+  if (!text || !*text) return;
+  portENTER_CRITICAL(&msgMux);
+  if (strncmp(msgLastQueued, text, kMsgLen - 1) != 0) {
+    const uint8_t next = (uint8_t)((msgHead + 1) % kMsgQueueLen);
+    if (next == msgTail) {
+      msgTail = (uint8_t)((msgTail + 1) % kMsgQueueLen);  // drop oldest pending
+    }
+    strncpy(msgQueue[msgHead], text, kMsgLen - 1);
+    msgQueue[msgHead][kMsgLen - 1] = '\0';
+    strncpy(msgLastQueued, text, kMsgLen - 1);
+    msgLastQueued[kMsgLen - 1] = '\0';
+    msgHead = next;
+  }
+  portEXIT_CRITICAL(&msgMux);
+}
+
+static void revealDueMessage(uint32_t now) {
+  if (now - msgLastRevealMs < kMsgDwellMs) return;
+
+  char line[kMsgLen];
+  bool have = false;
+  portENTER_CRITICAL(&msgMux);
+  if (msgTail != msgHead) {
+    memcpy(line, msgQueue[msgTail], kMsgLen);
+    msgTail = (uint8_t)((msgTail + 1) % kMsgQueueLen);
+    have = true;
+  }
+  portEXIT_CRITICAL(&msgMux);
+  if (!have) return;
+
+  if (msgLineCount < kMsgVisible) {
+    memcpy(msgLines[msgLineCount++], line, kMsgLen);
+  } else {
+    for (uint8_t i = 1; i < kMsgVisible; ++i) {
+      memcpy(msgLines[i - 1], msgLines[i], kMsgLen);
+    }
+    memcpy(msgLines[kMsgVisible - 1], line, kMsgLen);
+  }
+  msgLastRevealMs = now;
+}
+
+// ---- Search spinner ---------------------------------------------------------
+// A static eye rendered once into a sprite, then rotated each frame. Sits below
+// the message log so longer diagnostics have room.
+static constexpr int kSpinSize = 88;
 static constexpr int kSpinCx = LCD_WIDTH / 2;
-static constexpr int kSpinCy = 210;
-static constexpr int kSpinClear = 140;  // covers rotated corners
-static constexpr uint32_t kSpinPeriodMs = 2500;
+static constexpr int kSpinCy = 250;
+static constexpr uint32_t kSpinPeriodMs = 2000;
+
+static constexpr int kLogTop = 68;
+static constexpr int kLogLineH = 16;
 
 static void buildSpinSprite() {
   spinSprite.setColorDepth(16);
   if (!spinSprite.createSprite(kSpinSize, kSpinSize)) {
-    Serial.println("Spin sprite alloc failed");
-    spinReady = false;
+    Serial.println("Spinner sprite alloc failed");
     return;
   }
   spinSprite.fillScreen(panelColor(0x0000));
-  // Centered static eye: no blink animation, no status catchlight.
-  const float savedLookX = eye.lookX();
-  const float savedLookY = eye.lookY();
-  const float savedBlink = eye.blink();
+  // Centered, unblinking, no pairing catchlight — rotation supplies the motion.
   eye.applyRemote(0.0f, 0.0f, 0.0f);
-  eye.drawAt(spinSprite, kSpinSize * 0.5f, kSpinSize * 0.5f, 34.0f, false);
-  eye.applyRemote(savedLookX, savedLookY, savedBlink);
+  eye.drawAt(spinSprite, kSpinSize * 0.5f, kSpinSize * 0.5f, 32.0f, false);
   spinSprite.setPivot(kSpinSize * 0.5f, kSpinSize * 0.5f);
   spinReady = true;
 }
 
-static void drawPairStatus(lgfx::LovyanGFX& dst, PairUi phase, bool isLeader) {
+static void renderPairScreen(lgfx::LovyanGFX& dst, PairUi phase, bool isLeader, uint32_t now) {
   dst.fillScreen(panelColor(0x0000));
+  dst.setTextColor(panelColor(0xFFFF), panelColor(0x0000));
+  dst.setTextWrap(false);
+
   dst.setFont(&fonts::Font4);
   dst.setTextSize(1);
-  dst.setTextColor(panelColor(0xFFFF), panelColor(0x0000));
-  dst.setTextWrap(true);
-  dst.setCursor(8, 48);
-
+  dst.setCursor(8, 6);
   switch (phase) {
     case PairUi::Looking:
       dst.println("Looking for");
@@ -91,15 +152,19 @@ static void drawPairStatus(lgfx::LovyanGFX& dst, PairUi phase, bool isLeader) {
     case PairUi::Done:
       break;
   }
-}
 
-static void drawLookingSpinner(uint32_t now) {
-  if (!spinReady) return;
-  const int clearX = kSpinCx - kSpinClear / 2;
-  const int clearY = kSpinCy - kSpinClear / 2;
-  display.fillRect(clearX, clearY, kSpinClear, kSpinClear, panelColor(0x0000));
-  const float angle = (now % kSpinPeriodMs) * (360.0f / (float)kSpinPeriodMs);
-  spinSprite.pushRotateZoom(&display, (float)kSpinCx, (float)kSpinCy, angle, 1.0f, 1.0f);
+  if (phase != PairUi::Paired) {
+    dst.setFont(&fonts::Font2);
+    for (uint8_t i = 0; i < msgLineCount; ++i) {
+      dst.setCursor(6, kLogTop + i * kLogLineH);
+      dst.print(msgLines[i]);
+    }
+
+    if (spinReady) {
+      const float angle = (now % kSpinPeriodMs) * (360.0f / (float)kSpinPeriodMs);
+      spinSprite.pushRotateZoom(&dst, (float)kSpinCx, (float)kSpinCy, angle, 1.0f, 1.0f);
+    }
+  }
 }
 
 static void updatePairUi(const EyeSync& sync, uint32_t now) {
@@ -126,7 +191,6 @@ static void updatePairUi(const EyeSync& sync, uint32_t now) {
     case PairUi::Paired:
       if (now - pairUiSinceMs >= kPairMsgMs) {
         pairUi = PairUi::Done;
-        pairUiDrawn = PairUi::Looking;  // force clear on next draw path
       }
       break;
     case PairUi::Done:
@@ -175,6 +239,8 @@ void setup() {
   randomSeed(esp_random());
   eye.begin(LCD_WIDTH, LCD_HEIGHT);
   buildSpinSprite();
+
+  eyeSync.setLogSink(pushMessage);
   eyeSync.begin();
 
 #if ORKO_ENABLE_EXTERNAL_INPUT
@@ -217,17 +283,15 @@ void loop() {
   eyeSync.update(eye);
   updatePairUi(eyeSync, now);
 
-  // Full-screen pairing text until the link is confirmed; then eye only.
+  // Pairing screen composited off-screen and blitted once, so text and spinner
+  // never flicker.
   if (pairUi != PairUi::Done) {
-    if (pairUi != pairUiDrawn) {
-      pairUiDrawn = pairUi;
-      drawPairStatus(display, pairUi, eyeSync.isLeader());
-      Serial.printf("Pair UI: phase=%u leader=%d connected=%d\n",
-                    (unsigned)pairUi, (int)eyeSync.isLeader(), (int)eyeSync.connected());
-    }
-    if (pairUi == PairUi::Looking) {
-      // Text stays static; only the spinner region is redrawn/rotated.
-      drawLookingSpinner(now);
+    revealDueMessage(now);
+    if (useCanvas) {
+      renderPairScreen(canvas, pairUi, eyeSync.isLeader(), now);
+      canvas.pushSprite(0, 0);
+    } else {
+      renderPairScreen(display, pairUi, eyeSync.isLeader(), now);
     }
     delay(16);
     return;

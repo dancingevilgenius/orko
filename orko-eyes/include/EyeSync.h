@@ -10,8 +10,14 @@ class CartoonEye;
 // Role is known as soon as a peer advertisement is seen — not only after link.
 class EyeSync {
  public:
+  // Short (<40 char) human-readable pairing events for on-screen display.
+  using LogFn = void (*)(const char* msg);
+
   void begin();
   void update(CartoonEye& eye);
+
+  // Install before begin() to capture startup messages.
+  void setLogSink(LogFn fn);
 
   bool connected() const { return _connected; }
   bool isLeader() const { return _isLeader; }
@@ -25,7 +31,6 @@ class EyeSync {
   void startScan();
   void publish(CartoonEye& eye);
   void applyIncoming(CartoonEye& eye);
-  static int compareMac(const uint8_t* a, const uint8_t* b);
 
   bool _started = false;
   bool _connected = false;
