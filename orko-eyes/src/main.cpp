@@ -3,6 +3,7 @@
 #include "CartoonEye.h"
 #include "BoardConfig.h"
 #include "EyeSync.h"
+#include "BuildInfo.h"
 
 #if ORKO_ENABLE_EXTERNAL_INPUT
 #include "input/InputRouter.h"
@@ -23,14 +24,33 @@ QwiicJoystickSource qwiicStick;
 bool prevBlinkPressed = false;
 #endif
 
+static void showBootSplash(lgfx::LovyanGFX& dst) {
+  dst.fillScreen(panelColor(0x0000));
+  dst.setFont(&fonts::Font4);
+  dst.setTextSize(1);
+  dst.setTextColor(panelColor(0xFFFF), panelColor(0x0000));
+  dst.setTextWrap(true);
+  dst.setCursor(8, 28);
+  dst.println("Build");
+  dst.println(ORKO_BUILD_DATE);
+  dst.println();
+  dst.println("Commit");
+  dst.println(ORKO_GIT_COMMIT_MSG);
+
+  Serial.printf("Boot splash: %s | %s\n", ORKO_BUILD_DATE, ORKO_GIT_COMMIT_MSG);
+  delay(10000);
+  dst.fillScreen(panelColor(0x0000));
+}
+
 void setup() {
   Serial.begin(115200);
   delay(200);
 
   display.init();
-  display.setRotation(0);  // portrait; USB toward bottom on ES3C28P
+  display.setRotation(2);  // portrait 180°; matches current LCD mount
   display.setBrightness(200);
   display.fillScreen(panelColor(TFT_BLACK));
+  showBootSplash(display);
 
   canvas.setColorDepth(16);
   useCanvas = canvas.createSprite(LCD_WIDTH, LCD_HEIGHT);
@@ -81,10 +101,13 @@ void loop() {
   eye.update(now);
   eyeSync.update(eye);
 
-  // Smallest catchlight: red = leader/controller, blue = follower/controlled.
-  // Slow blink while waiting, fast while scanning/connecting, solid once linked.
-  const uint16_t statusColor =
-      eyeSync.isLeader() ? panelColor(0xF800) : panelColor(0x001F);
+  // Smallest catchlight: warm white until peer seen, then red=leader / blue=follower
+  // (elected by lower BLE MAC). Slow blink while waiting, fast while scanning /
+  // connecting, solid once linked.
+  uint16_t statusColor = panelColor(0xFFDE);  // unknown role
+  if (eyeSync.roleKnown()) {
+    statusColor = eyeSync.isLeader() ? panelColor(0xF800) : panelColor(0x001F);
+  }
   CartoonEye::StatusBlink statusBlink = CartoonEye::StatusBlink::Slow;
   if (eyeSync.connected()) {
     statusBlink = CartoonEye::StatusBlink::Solid;

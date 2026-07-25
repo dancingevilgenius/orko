@@ -26,6 +26,8 @@ static NimBLEClient* gClient = nullptr;
 static NimBLERemoteCharacteristic* gRemoteGaze = nullptr;
 
 static uint8_t gLocalMac[6] = {};
+static uint8_t gPeerMac[6] = {};
+static volatile bool gPeerMacKnown = false;
 static volatile bool gPeerConnected = false;
 static volatile bool gHaveIncoming = false;
 static uint8_t gIncoming[kGazeBytes] = {};
@@ -34,6 +36,12 @@ static bool gScanBurstActive = false;
 static uint32_t gPhaseStartMs = 0;
 static bool gPendingConnect = false;
 static NimBLEAddress gPendingLeader;
+
+static void notePeerMac(const uint8_t* peer) {
+  if (!peer) return;
+  memcpy(gPeerMac, peer, 6);
+  gPeerMacKnown = true;
+}
 
 static void packGaze(uint8_t* out, float lookX, float lookY, float blink) {
   auto q15 = [](float v) -> int16_t {
@@ -78,8 +86,14 @@ static bool looksLikePeer(NimBLEAdvertisedDevice* device) {
 }
 
 class ServerCallbacks : public NimBLEServerCallbacks {
-  void onConnect(NimBLEServer* /*server*/) override {
+  void onConnect(NimBLEServer* server) override {
     gPeerConnected = true;
+    // Peripheral link means we won MAC election (lower MAC). Record peer if available.
+    if (server && server->getConnectedCount() > 0) {
+      NimBLEConnInfo info = server->getPeerInfo(0);
+      NimBLEAddress addr = info.getAddress();
+      notePeerMac(addr.getNative());
+    }
     Serial.println("EyeSync: peer connected (we are LEADER / peripheral)");
   }
 
@@ -92,9 +106,12 @@ class ServerCallbacks : public NimBLEServerCallbacks {
 };
 
 class ClientCallbacks : public NimBLEClientCallbacks {
-  void onConnect(NimBLEClient* /*client*/) override {
+  void onConnect(NimBLEClient* client) override {
     gPeerConnected = true;
     gConnecting = false;
+    if (client) {
+      notePeerMac(client->getPeerAddress().getNative());
+    }
     Serial.println("EyeSync: connected to peer (we are FOLLOWER / central)");
   }
 
@@ -197,16 +214,26 @@ class ScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
     if (!looksLikePeer(advertisedDevice)) return;
     if (!advertisedDevice->isConnectable()) return;
     if (advertisedDevice->getAddress() == NimBLEDevice::getAddress()) return;
-    if (gConnecting || gPendingConnect || (gClient && gClient->isConnected())) return;
 
     const uint8_t* peer = advertisedDevice->getAddress().getNative();
+    const bool alreadyKnown = gPeerMacKnown;
+    notePeerMac(peer);
+
     // Higher MAC connects to lower MAC (lower MAC stays leader/peripheral).
-    if (cmpMac(gLocalMac, peer) <= 0) {
-      // We are lower-or-equal MAC: stay peripheral; peer should connect to us.
+    const int cmp = cmpMac(gLocalMac, peer);
+    if (cmp < 0) {
+      // We are lower MAC: stay peripheral; peer should connect to us.
+      if (!alreadyKnown) {
+        Serial.printf("EyeSync: saw peer %s — MAC election: we are LEADER\n",
+                      advertisedDevice->getAddress().toString().c_str());
+      }
       return;
     }
+    if (cmp == 0) return;
 
-    Serial.printf("EyeSync: saw peer %s (name='%s') — queue follower connect\n",
+    if (gConnecting || gPendingConnect || (gClient && gClient->isConnected())) return;
+
+    Serial.printf("EyeSync: saw peer %s (name='%s') — MAC election: we are FOLLOWER, queue connect\n",
                   advertisedDevice->getAddress().toString().c_str(),
                   advertisedDevice->haveName() ? advertisedDevice->getName().c_str() : "");
     gPendingLeader = advertisedDevice->getAddress();
@@ -253,7 +280,9 @@ void EyeSync::begin() {
   gPhaseStartMs = millis();
   _started = true;
   _isLeader = true;
-  Serial.println("EyeSync: advertising as OrkoEye; will scan in bursts for peer");
+  _roleKnown = false;
+  gPeerMacKnown = false;
+  Serial.println("EyeSync: advertising as OrkoEye; role = lower BLE MAC (elected on peer sighting)");
 }
 
 void EyeSync::startAdvertising() {
@@ -311,7 +340,23 @@ void EyeSync::update(CartoonEye& eye) {
 
   const bool following = (gClient && gClient->isConnected());
   _connected = gPeerConnected || following;
-  _isLeader = !following;
+
+  // Elect role from peer MAC as soon as known; connection only confirms it.
+  if (gPeerMacKnown) {
+    _roleKnown = true;
+    _isLeader = cmpMac(_localMac, gPeerMac) < 0;
+  } else if (following) {
+    _roleKnown = true;
+    _isLeader = false;
+  } else if (gPeerConnected) {
+    // Peer connected to our peripheral GATT server → we are the leader.
+    _roleKnown = true;
+    _isLeader = true;
+  } else {
+    _roleKnown = false;
+    _isLeader = true;  // protocol default until a peer is observed
+  }
+
   // Fast-blink while actively hunting or connecting; advertise-only waits stay slow.
   _pairing = !_connected && (gConnecting || gPendingConnect || gScanBurstActive);
 
@@ -359,8 +404,8 @@ void EyeSync::update(CartoonEye& eye) {
 
   if (millis() - _lastStatusMs >= kStatusLogMs) {
     _lastStatusMs = millis();
-    Serial.printf("EyeSync: status connected=%d leader=%d following=%d scanning=%d pending=%d\n",
-                  (int)_connected, (int)_isLeader, (int)following, (int)gScanBurstActive,
-                  (int)gPendingConnect);
+    Serial.printf("EyeSync: status connected=%d roleKnown=%d leader=%d following=%d scanning=%d pending=%d\n",
+                  (int)_connected, (int)_roleKnown, (int)_isLeader, (int)following,
+                  (int)gScanBurstActive, (int)gPendingConnect);
   }
 }
