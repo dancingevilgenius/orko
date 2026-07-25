@@ -16,6 +16,10 @@ class EyeSync {
   void begin();
   void update(CartoonEye& eye);
 
+  // Hang up, stop the host task and power the BLE controller down. begin()
+  // brings it all back and re-runs role election from scratch.
+  void end();
+
   // Install before begin() to capture startup messages.
   void setLogSink(LogFn fn);
 

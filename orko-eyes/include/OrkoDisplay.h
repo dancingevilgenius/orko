@@ -66,16 +66,31 @@ class OrkoDisplay : public lgfx::LGFX_Device {
       cfg.pin_rst    = PIN_TOUCH_RST;
       cfg.bus_shared = true;
       cfg.offset_rotation = 0;
-      cfg.i2c_port   = 0;
-      cfg.i2c_addr   = 0x38;
+      cfg.i2c_port   = TOUCH_I2C_PORT;
+      cfg.i2c_addr   = TOUCH_I2C_ADDR;
       cfg.pin_sda    = PIN_TOUCH_SDA;
       cfg.pin_scl    = PIN_TOUCH_SCL;
-      cfg.freq       = 400000;
+      cfg.freq       = TOUCH_I2C_FREQ;
       _touch_instance.config(cfg);
       _panel_instance.setTouch(&_touch_instance);
     }
 
     setPanel(&_panel_instance);
+  }
+
+  // Backlight only. Goes straight at the panel so a fade cannot overwrite the
+  // awake level that LGFX remembers for setBrightness()/getBrightness().
+  void setBacklight(uint8_t level) { _panel_instance.setBrightness(level); }
+
+  // ILI9341 SLPIN/SLPOUT. The caller owns the backlight ramp either side, and
+  // must allow 120ms after each before touching the panel again.
+  void panelSleep() { _panel_instance.setSleep(true); }
+  void panelWake() { _panel_instance.setSleep(false); }
+
+  bool setTouchPowerMode(uint8_t mode) {
+    return lgfx::i2c::writeRegister8(TOUCH_I2C_PORT, TOUCH_I2C_ADDR,
+                                     FT6336_PMODE_REG, mode, 0, TOUCH_I2C_FREQ)
+        .has_value();
   }
 
  private:

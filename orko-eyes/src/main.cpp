@@ -5,6 +5,8 @@
 #include "CartoonEye.h"
 #include "BoardConfig.h"
 #include "EyeSync.h"
+#include "SleepMode.h"
+#include "TouchGesture.h"
 #include "BuildInfo.h"
 
 #if ORKO_ENABLE_EXTERNAL_INPUT
@@ -18,8 +20,12 @@ lgfx::LGFX_Sprite canvas(&display);
 lgfx::LGFX_Sprite spinSprite(&display);
 CartoonEye eye;
 EyeSync eyeSync;
+TouchGesture gesture;
+SleepMode sleepMode;
 bool useCanvas = false;
 bool spinReady = false;
+
+static constexpr uint8_t kAwakeBrightness = 200;
 
 #if ORKO_ENABLE_EXTERNAL_INPUT
 InputRouter inputs;
@@ -241,6 +247,50 @@ static void showBootSplash(lgfx::LovyanGFX& dst, const char* resetReason) {
   dst.fillScreen(panelColor(0x0000));
 }
 
+static void renderEye() {
+  if (useCanvas) {
+    eye.draw(canvas);
+    canvas.pushSprite(0, 0);
+  } else {
+    eye.draw(display);
+  }
+}
+
+// Drives the lid straight from here rather than through the blink schedule: the
+// eye has to end up fully shut and stay shut, which a blink will not do.
+static void animateLid(bool closing) {
+  static constexpr uint32_t kLidMs = 420;
+  const uint32_t startMs = millis();
+  for (;;) {
+    const uint32_t elapsed = millis() - startMs;
+    if (elapsed >= kLidMs) break;
+    const float t = (float)elapsed / (float)kLidMs;
+    eye.applyRemote(0.0f, 0.0f, closing ? t : 1.0f - t);
+    renderEye();
+  }
+  eye.applyRemote(0.0f, 0.0f, closing ? 1.0f : 0.0f);
+  renderEye();
+}
+
+// Swipe down. Closes the eye, drops everything that draws current, and blocks
+// until a swipe up comes back through the touch controller.
+static void enterSleep() {
+  Serial.println("Sleep: swipe down");
+  animateLid(true);
+  eyeSync.end();
+
+  sleepMode.run(gesture);
+
+  Serial.printf("Wake: swipe up after %lums\n",
+                (unsigned long)sleepMode.lastDurationMs());
+  // Panel is back but dark, so put the closed lid up before the light: the eye
+  // opens from where it fell asleep instead of flashing a stale frame.
+  renderEye();
+  sleepMode.restoreBacklight();
+  animateLid(false);
+  eyeSync.begin();
+}
+
 void setup() {
   Serial.begin(115200);
   delay(200);
@@ -249,9 +299,10 @@ void setup() {
 
   display.init();
   display.setRotation(2);  // portrait 180°; matches current LCD mount
-  display.setBrightness(200);
+  display.setBrightness(kAwakeBrightness);
   display.fillScreen(panelColor(TFT_BLACK));
   showBootSplash(display, resetReason);
+  sleepMode.begin(&display, kAwakeBrightness);
 
   canvas.setColorDepth(16);
   useCanvas = canvas.createSprite(LCD_WIDTH, LCD_HEIGHT);
@@ -287,6 +338,15 @@ void setup() {
 void loop() {
   const uint32_t now = millis();
 
+  // Polled every frame even when a controller or the peer is driving the gaze:
+  // the swipe recognizer is the only way into sleep.
+  int16_t tx = 0, ty = 0;
+  const bool touching = display.getTouch(&tx, &ty) != 0;
+  if (gesture.update(touching, tx, ty, now) == TouchGesture::Swipe::Down) {
+    enterSleep();
+    return;
+  }
+
   if (!eye.remoteControl()) {
 #if ORKO_ENABLE_EXTERNAL_INPUT
     inputs.update();
@@ -299,13 +359,11 @@ void loop() {
         eye.triggerBlink();
       }
     } else {
-      int16_t tx = 0, ty = 0;
-      eye.lookAt((float)tx, (float)ty, display.getTouch(&tx, &ty));
+      eye.lookAt((float)tx, (float)ty, touching);
     }
     prevBlinkPressed = in.blinkPressed;
 #else
-    int16_t tx = 0, ty = 0;
-    eye.lookAt((float)tx, (float)ty, display.getTouch(&tx, &ty));
+    eye.lookAt((float)tx, (float)ty, touching);
 #endif
   }
 
@@ -346,12 +404,7 @@ void loop() {
   }
   eye.setStatusIndicator(statusColor, statusBlink);
 
-  if (useCanvas) {
-    eye.draw(canvas);
-    canvas.pushSprite(0, 0);
-  } else {
-    eye.draw(display);
-  }
+  renderEye();
 
   // Frame rate bounds how tightly a shared blink instant can actually be shown,
   // so report it next to the link latency.

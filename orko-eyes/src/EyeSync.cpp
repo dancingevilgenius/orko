@@ -208,6 +208,12 @@ class GazeCallbacks : public NimBLECharacteristicCallbacks {
   }
 };
 
+// Statics rather than new: begin() runs again after every wake from sleep, and
+// nothing here owns a heap-allocated callback long enough to free it.
+static ServerCallbacks gServerCallbacks;
+static ClientCallbacks gClientCallbacks;
+static GazeCallbacks gGazeCallbacks;
+
 static void notifyCb(NimBLERemoteCharacteristic* /*chr*/, uint8_t* data, size_t length,
                      bool /*isNotify*/) {
   if (length >= kGazeBytes) {
@@ -231,7 +237,7 @@ static bool connectAsFollower(const NimBLEAddress& leaderAddr) {
 
   if (!gClient) {
     gClient = NimBLEDevice::createClient();
-    gClient->setClientCallbacks(new ClientCallbacks(), false);
+    gClient->setClientCallbacks(&gClientCallbacks, false);
     // Bounded so a bad attempt cannot stall the render loop for long.
     gClient->setConnectTimeout(6);
     // 7.5-15ms connection interval: a packet waits less for its slot, which
@@ -331,13 +337,13 @@ void EyeSync::begin() {
   esLog("Me %s", local.toString().c_str());
 
   gServer = NimBLEDevice::createServer();
-  gServer->setCallbacks(new ServerCallbacks());
+  gServer->setCallbacks(&gServerCallbacks, false);
 
   NimBLEService* service = gServer->createService(SERVICE_UUID);
   gGazeChar = service->createCharacteristic(
       GAZE_UUID,
       NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::WRITE);
-  gGazeChar->setCallbacks(new GazeCallbacks());
+  gGazeChar->setCallbacks(&gGazeCallbacks);
   uint8_t zeros[kGazeBytes] = {};
   gGazeChar->setValue(zeros, kGazeBytes);
   service->start();
@@ -349,6 +355,53 @@ void EyeSync::begin() {
   _isLeader = true;
   _roleKnown = false;
   gPeerMacKnown = false;
+}
+
+void EyeSync::end() {
+  if (!_started) return;
+
+  // Hang up first so the peer sees a disconnect instead of waiting out its
+  // supervision timeout wondering where we went.
+  if (gClient && gClient->isConnected()) {
+    gClient->disconnect();
+  }
+  for (int i = 0; gServer && gServer->getConnectedCount() && i < 4; ++i) {
+    gServer->disconnect(gServer->getPeerInfo(0).getConnHandle());
+    delay(20);
+  }
+  NimBLEDevice::getScan()->stop();
+  NimBLEDevice::stopAdvertising();
+  delay(20);
+
+  // clearAll deletes the server, scan and client objects; the call also takes
+  // the controller down with the host, so the radio stops drawing current.
+  NimBLEDevice::deinit(true);
+
+  gServer = nullptr;
+  gGazeChar = nullptr;
+  gClient = nullptr;
+  gRemoteGaze = nullptr;
+  gPeerMacKnown = false;
+  gPeerConnected = false;
+  gHaveIncoming = false;
+  gConnecting = false;
+  gPendingConnect = false;
+  gProbePending = false;
+  gBlinkSeq = 0;
+  gAnnouncedBlinkAtMs = 0;
+  gScanHitCount = 0;
+  gPeerHitCount = 0;
+
+  _started = false;
+  _connected = false;
+  _isLeader = true;
+  _roleKnown = false;
+  _pairing = false;
+  _oneWayMs = 0;
+  _probeOutstanding = false;
+  _lastBlinkSeq = 0xFFFF;
+
+  esLog("BLE off");
 }
 
 void EyeSync::startAdvertising() {
