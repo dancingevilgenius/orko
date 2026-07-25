@@ -133,10 +133,13 @@ void CartoonEye::update(uint32_t nowMs) {
 
 void CartoonEye::draw(lgfx::LovyanGFX& dst) {
   dst.fillScreen(_bg);
+  drawAt(dst, _cx, _cy, _eyeR);
+}
 
-  const int cx = (int)_cx;
-  const int cy = (int)_cy;
-  const int eyeR = (int)_eyeR;
+void CartoonEye::drawAt(lgfx::LovyanGFX& dst, float cxF, float cyF, float eyeRF, bool showStatusDot) {
+  const int cx = (int)cxF;
+  const int cy = (int)cyF;
+  const int eyeR = (int)eyeRF;
 
   // Yellow iris stays centered; long axis follows the screen's wider side.
   // Base size was 0.8 * eyeR; +50% in both axes → 1.2 * eyeR.
@@ -174,10 +177,14 @@ void CartoonEye::draw(lgfx::LovyanGFX& dst) {
   const int hiSmall = pupilR / 5 > 2 ? pupilR / 5 : 2;
   const int hiSmallX = hx + pupilR / 2 + 2;
   const int hiSmallY = hy + pupilR / 2 + 4;
-  const uint16_t statusDot =
-      statusDotVisible(millis()) ? _statusColor : _pupil;
   dst.fillCircle(hx, hy, hiBig, _highlight);
-  dst.fillCircle(hiSmallX, hiSmallY, hiSmall, statusDot);
+  if (showStatusDot) {
+    const uint16_t statusDot =
+        statusDotVisible(millis()) ? _statusColor : _pupil;
+    dst.fillCircle(hiSmallX, hiSmallY, hiSmall, statusDot);
+  } else {
+    dst.fillCircle(hiSmallX, hiSmallY, hiSmall, _highlight);
+  }
 
   if (_blink > 0.01f) {
     const int closePx = (int)(_blink * (eyeR * 2 + 8));
@@ -196,7 +203,13 @@ void CartoonEye::draw(lgfx::LovyanGFX& dst) {
       dst.fillCircle(pupilX, pupilY, innerR, _irisInner);
       dst.fillCircle(pupilX, pupilY, pupilR, _pupil);
       dst.fillCircle(hx, hy, hiBig, _highlight);
-      dst.fillCircle(hiSmallX, hiSmallY, hiSmall, statusDot);
+      if (showStatusDot) {
+        const uint16_t statusDot =
+            statusDotVisible(millis()) ? _statusColor : _pupil;
+        dst.fillCircle(hiSmallX, hiSmallY, hiSmall, statusDot);
+      } else {
+        dst.fillCircle(hiSmallX, hiSmallY, hiSmall, _highlight);
+      }
       dst.clearClipRect();
     }
   }

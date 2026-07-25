@@ -13,6 +13,9 @@ class CartoonEye {
   void begin(int width, int height);
   void update(uint32_t nowMs);
   void draw(lgfx::LovyanGFX& dst);
+  // Draw at an explicit center/radius without clearing the destination.
+  // showStatusDot=false omits the pairing catchlight (used by the search spinner).
+  void drawAt(lgfx::LovyanGFX& dst, float cx, float cy, float eyeR, bool showStatusDot = true);
 
   // Optional: steer gaze toward a screen point (e.g. touch). Pass false to resume idle.
   void lookAt(float x, float y, bool active);

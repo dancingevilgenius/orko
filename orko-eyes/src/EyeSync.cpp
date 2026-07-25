@@ -8,6 +8,7 @@
 #include <NimBLEDevice.h>
 #include <Arduino.h>
 #include <string.h>
+#include <string>
 
 namespace {
 
@@ -17,8 +18,7 @@ static NimBLEUUID GAZE_UUID("7f2a0002-8c4e-4f1b-9a6d-12ab34cd5601");
 static constexpr size_t kGazeBytes = 6;
 static constexpr uint32_t kPublishIntervalMs = 33;    // ~30 Hz
 static constexpr uint32_t kStatusLogMs = 5000;
-static constexpr uint32_t kScanBurstMs = 2500;         // scan for peer
-static constexpr uint32_t kAdvertiseOnlyMs = 1500;     // let ads be heard
+static constexpr uint8_t kMfgOrko[6] = {0xFF, 0xFF, 'O', 'R', 'K', 'O'};
 
 static NimBLEServer* gServer = nullptr;
 static NimBLECharacteristic* gGazeChar = nullptr;
@@ -33,9 +33,10 @@ static volatile bool gHaveIncoming = false;
 static uint8_t gIncoming[kGazeBytes] = {};
 static bool gConnecting = false;
 static bool gScanBurstActive = false;
-static uint32_t gPhaseStartMs = 0;
 static bool gPendingConnect = false;
 static NimBLEAddress gPendingLeader;
+static uint32_t gScanHitCount = 0;
+static uint32_t gPeerHitCount = 0;
 
 static void notePeerMac(const uint8_t* peer) {
   if (!peer) return;
@@ -80,8 +81,17 @@ static bool looksLikePeer(NimBLEAdvertisedDevice* device) {
   if (!device) return false;
   if (device->isAdvertisingService(SERVICE_UUID)) return true;
   if (device->haveServiceUUID() && device->getServiceUUID().equals(SERVICE_UUID)) return true;
-  // 128-bit UUID often lands in scan response; name is a reliable fallback.
-  if (device->haveName() && device->getName() == "OrkoEye") return true;
+  if (device->haveName()) {
+    const std::string& name = device->getName();
+    if (name == "OrkoEye" || name.find("Orko") != std::string::npos) return true;
+  }
+  if (device->haveManufacturerData()) {
+    const std::string mfg = device->getManufacturerData();
+    if (mfg.size() >= sizeof(kMfgOrko) &&
+        memcmp(mfg.data(), kMfgOrko, sizeof(kMfgOrko)) == 0) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -211,10 +221,22 @@ class ScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
     }
 #endif
 
-    if (!looksLikePeer(advertisedDevice)) return;
+    if (!advertisedDevice) return;
+    gScanHitCount++;
+
+    if (!looksLikePeer(advertisedDevice)) {
+      // Occasional breadcrumb so we know the radio is hearing anything at all.
+      if ((gScanHitCount % 25u) == 1u) {
+        Serial.printf("EyeSync: scan hearing devices (hits=%lu) last='%s'\n",
+                      (unsigned long)gScanHitCount,
+                      advertisedDevice->haveName() ? advertisedDevice->getName().c_str() : "(no name)");
+      }
+      return;
+    }
     if (!advertisedDevice->isConnectable()) return;
     if (advertisedDevice->getAddress() == NimBLEDevice::getAddress()) return;
 
+    gPeerHitCount++;
     const uint8_t* peer = advertisedDevice->getAddress().getNative();
     const bool alreadyKnown = gPeerMacKnown;
     notePeerMac(peer);
@@ -275,37 +297,42 @@ void EyeSync::begin() {
   service->start();
 
   startAdvertising();
-  // Start in advertise-only phase so peers can discover us before we scan.
-  gScanBurstActive = false;
-  gPhaseStartMs = millis();
+  startScan();
   _started = true;
   _isLeader = true;
   _roleKnown = false;
   gPeerMacKnown = false;
-  Serial.println("EyeSync: advertising as OrkoEye; role = lower BLE MAC (elected on peer sighting)");
+  Serial.println("EyeSync: concurrent adv+scan as OrkoEye; role = lower BLE MAC");
 }
 
 void EyeSync::startAdvertising() {
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
-  adv->addServiceUUID(SERVICE_UUID);
+  // Put the peer ID in the primary ADV payload. Active scanning waits for a
+  // scan response before onResult(); if that RSP is missed, the peer is never
+  // reported during an infinite scan.
+  adv->setManufacturerData(std::string(reinterpret_cast<const char*>(kMfgOrko), sizeof(kMfgOrko)));
   adv->setName("OrkoEye");
-  adv->setScanResponse(true);
+  adv->setScanResponse(false);
+  adv->setMinInterval(0x20);  // 20ms
+  adv->setMaxInterval(0x40);  // 40ms
   adv->setMinPreferred(0x06);
   adv->setMaxPreferred(0x12);
   NimBLEDevice::startAdvertising();
+  Serial.println("EyeSync: advertising started");
 }
 
 void EyeSync::startScan() {
   NimBLEScan* scan = NimBLEDevice::getScan();
-  scan->setAdvertisedDeviceCallbacks(&gScanCallbacks, false);
-  // Low duty cycle so advertising still gets airtime while scanning.
-  scan->setInterval(320);  // units of 0.625ms ≈ 200ms
-  scan->setWindow(48);     // ≈ 30ms
-  scan->setActiveScan(true);
+  // wantDuplicates=true so a later packet can still match after a thin first ADV.
+  scan->setAdvertisedDeviceCallbacks(&gScanCallbacks, true);
+  scan->setInterval(160);  // ≈ 100ms
+  scan->setWindow(48);     // ≈ 30ms — leave airtime for our own advertising
+  // Passive: report primary ADV immediately (do not wait for SCAN_RSP).
+  scan->setActiveScan(false);
+  scan->setMaxResults(0);
   scan->start(0, nullptr, false);
   gScanBurstActive = true;
-  gPhaseStartMs = millis();
-  Serial.println("EyeSync: scan burst started");
+  Serial.println("EyeSync: passive scan started (concurrent with advertising)");
 }
 
 void EyeSync::publish(CartoonEye& eye) {
@@ -357,7 +384,7 @@ void EyeSync::update(CartoonEye& eye) {
     _isLeader = true;  // protocol default until a peer is observed
   }
 
-  // Fast-blink while actively hunting or connecting; advertise-only waits stay slow.
+  // Fast-blink while actively hunting or connecting.
   _pairing = !_connected && (gConnecting || gPendingConnect || gScanBurstActive);
 
   if (following) {
@@ -371,28 +398,13 @@ void EyeSync::update(CartoonEye& eye) {
     }
   }
 
-  // Alternate advertise-only / scan bursts until linked. Continuous high-duty
-  // scan prevents peers from seeing each other's advertisements on ESP32.
   if (!_connected && !gConnecting) {
-    const uint32_t now = millis();
-    if (gScanBurstActive) {
-      if (now - gPhaseStartMs >= kScanBurstMs) {
-        NimBLEDevice::getScan()->stop();
-        gScanBurstActive = false;
-        gPhaseStartMs = now;
-        ensureAdvertising();
-        Serial.println("EyeSync: advertise-only phase");
-      }
-    } else {
-      if (now - gPhaseStartMs >= kAdvertiseOnlyMs) {
-        ensureAdvertising();
-        startScan();
-      } else {
-        ensureAdvertising();
-      }
+    // Stay visible + keep listening until linked.
+    ensureAdvertising();
+    if (!gScanBurstActive || !NimBLEDevice::getScan()->isScanning()) {
+      startScan();
     }
   } else if (_connected) {
-    // Stop scanning once linked; keep advertising if we are the peripheral leader.
     if (gScanBurstActive) {
       NimBLEDevice::getScan()->stop();
       gScanBurstActive = false;
@@ -404,8 +416,12 @@ void EyeSync::update(CartoonEye& eye) {
 
   if (millis() - _lastStatusMs >= kStatusLogMs) {
     _lastStatusMs = millis();
-    Serial.printf("EyeSync: status connected=%d roleKnown=%d leader=%d following=%d scanning=%d pending=%d\n",
-                  (int)_connected, (int)_roleKnown, (int)_isLeader, (int)following,
-                  (int)gScanBurstActive, (int)gPendingConnect);
+    Serial.printf(
+        "EyeSync: status connected=%d roleKnown=%d leader=%d following=%d scanning=%d "
+        "pending=%d scanHits=%lu peerHits=%lu adv=%d\n",
+        (int)_connected, (int)_roleKnown, (int)_isLeader, (int)following,
+        (int)gScanBurstActive, (int)gPendingConnect,
+        (unsigned long)gScanHitCount, (unsigned long)gPeerHitCount,
+        (int)NimBLEDevice::getAdvertising()->isAdvertising());
   }
 }
